@@ -90,13 +90,13 @@ def test_chop_ranks_high_rs_ahead_of_knife() -> None:
     assert weak.rank == 2
 
 
-def test_bull_does_not_push_full_timing() -> None:
+def test_bull_allows_full_stance_without_thematic_penalty() -> None:
     strong = _board("BK1615", "金属铜", rs_share=0.80, knife_share=0.05)
     winner, stance = assign_board_scores([strong], market_regime="bull")
-    assert stance == "half_watch"
+    assert stance == "full"
     assert winner is not None
-    assert winner.live_score == pytest.approx(0.80 - 0.05 - BULL_PENALTY)
-    assert "不加仓" in build_reason(winner, stance, market_regime="bull")
+    assert winner.live_score == pytest.approx(0.80 - 0.05)
+    assert "顺风" in build_reason(winner, stance, market_regime="bull")
 
 
 def test_bear_recommends_nothing() -> None:
@@ -1703,4 +1703,265 @@ def test_injected_fetcher_leaves_the_bars_source_unobserved() -> None:
     )
 
     assert result.bars_source is None
+
+
+# ---------------------------------------------------------------------------
+# Eastmoney resilience, P0 guards, QFQ adjustment, P1 hygiene & drill-down
+# ---------------------------------------------------------------------------
+
+
+def test_board_list_within_ttl_skips_eastmoney_network(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Routine daily scans reuse a recent taxonomy list instead of hitting clist."""
+    import src.market_pick.boards as boards
+
+    cache = _use_tmp_cache(monkeypatch, tmp_path)
+    _seed_board_list(
+        cache,
+        date(2024, 1, 1),
+        [{"bk": "BK1615", "name": "金属铜", "board_type": "industry"}],
+    )
+
+    def boom(board_type: str) -> list[dict[str, str]]:
+        raise AssertionError("list within TTL must not call Eastmoney")
+
+    monkeypatch.setattr(boards, "_fetch_board_list", boom)
+    rows = boards._load_board_list(date(2024, 1, 4), refresh=False)
+    assert rows[0]["bk"] == "BK1615"
+
+
+def test_bulk_sweep_checkpoints_pages_and_resumes_without_redoing_page_1(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """When page 2 fails transiently, a retry resumes from page 2 using the checkpoint."""
+    import src.market_pick.boards as boards
+
+    cache = _use_tmp_cache(monkeypatch, tmp_path)
+    as_of = date(2024, 1, 2)
+    metas = _board_metas(30)
+    _seed_board_list(cache, as_of, metas)
+    monkeypatch.setattr(boards, "_BULK_MIN_CODES", {"industry": 10, "concept": 10})
+
+    page1_rows = _bulk_rows([str(m["name"]) for m in metas[:15]], 20)
+    page2_rows = _bulk_rows([str(m["name"]) for m in metas[15:]], 20)
+    total_rows = len(page1_rows) + len(page2_rows)
+    seen_pages: list[int] = []
+    fail_page2 = {"enabled": True}
+
+    def fake_get_json(url: str, *, params: dict) -> dict:
+        pn = int(params["pn"])
+        seen_pages.append(pn)
+        if pn == 1:
+            return {"data": {"diff": page1_rows, "total": total_rows}}
+        if fail_page2["enabled"]:
+            raise ConnectionError("transient reset on page 2")
+        return {"data": {"diff": page2_rows, "total": total_rows}}
+
+    monkeypatch.setattr(boards, "get_json", fake_get_json)
+    # First run: page 1 succeeds & is checkpointed, page 2 fails -> aborted
+    assert boards.bulk_fill_members(as_of, metas) == 0
+    assert seen_pages[0] == 1
+    assert (cache / "members" / f"_bulk_pages_{as_of.isoformat()}.json").is_file()
+
+    # Second run (forced retry): page 1 must NOT be re-fetched; resumes at page 2!
+    fail_page2["enabled"] = False
+    seen_pages.clear()
+    boards._reset_clist_state()
+    boards._tripped_until = None
+    assert boards.bulk_fill_members(as_of, metas, force_retry=True) == 30
+    assert seen_pages == [2]
+    assert not (cache / "members" / f"_bulk_pages_{as_of.isoformat()}.json").exists()
+
+
+def test_historical_scan_skips_same_day_live_overlay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Scanning a past date must never overwrite historical bars with today's live quote."""
+    import src.market_pick.scan as scan
+
+    def boom_overlay(data_map, *, as_of_date):
+        raise AssertionError("live overlay must not run on historical as_of dates")
+
+    monkeypatch.setattr(scan, "_apply_same_day_overlay", boom_overlay)
+    days = pd.bdate_range("2023-06-01", periods=150)
+    frame = pd.DataFrame({"close": [10.0 + 0.05 * i for i in range(150)]}, index=days)
+    result = run_market_pick_scan(
+        as_of=date(2024, 1, 2),
+        boards=[BoardUniverse("BK1", "A", "industry", ["000001.SZ"])],
+        fetch_ohlcv=lambda syms, *a: ({s: frame.copy() for s in syms}, {}),
+    )
+    assert result.provisional is False
+
+
+def test_breadth_cold_rebuilds_reason_without_recommending_wiped_winner() -> None:
+    """When breadth forces stance='none', hero reason must not still recommend a board."""
+    from src.market_pick.score import build_reason
+
+    leader = _board("BK1615", "金属铜", rs_share=0.65, knife_share=0.05, timing_mult=1.0)
+    leader.rank = 1
+    reason = build_reason(
+        None,
+        "none",
+        market_regime="chop",
+        map_row=leader,
+        breadth_summary="亏钱效应预警（退潮冰点，暂停新开仓）：上涨占比 18%。",
+        breadth_capped=True,
+    )
+    assert "今天先别买新的" in reason
+    assert "金属铜：" not in reason
+    assert "亏钱效应预警" in reason
+
+
+def test_stale_sector_pick_gate_is_ignored_for_different_date(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    from src.sector_pick.models import SectorPickResult, SectorPickState, SectorScore
+    from src.sector_pick.store import save_state
+
+    save_state(
+        SectorPickState(
+            enabled_keys=["cro"],
+            result=SectorPickResult(
+                as_of="2026-08-01",
+                scanned_at="2026-08-01T00:00:00+00:00",
+                sectors=[
+                    SectorScore(
+                        key="cro",
+                        name="医疗研发外包",
+                        panel="BK1600",
+                        run_id="r",
+                        variant="f0_prime",
+                        book_healthy=False,
+                        holding_count=0,
+                        skip_reason="策略空仓",
+                    )
+                ],
+            ),
+        )
+    )
+    # Stale 2026-08-01 sector-pick state must not veto a 2026-08-31 scan.
+    assert "cro" not in load_catalog_gates("2026-08-31")
+    # Same-day state still applies.
+    assert load_catalog_gates("2026-08-01")["cro"].holding_count == 0
+
+
+def test_price_tag_board_is_skipped_from_recommendation() -> None:
+    tag_board = _board("BK1715", "趋势股", board_type="concept", rs_share=0.90, knife_share=0.0, timing_mult=1.0)
+    real_board = _board("BK1615", "金属铜", board_type="industry", rs_share=0.55, knife_share=0.05, timing_mult=1.0)
+    winner, stance = assign_board_scores([tag_board, real_board], market_regime="chop")
+    assert stance == "full"
+    assert winner is not None and winner.bk == "BK1615"
+    assert tag_board.skip_reason is not None and "价格结果标签" in tag_board.skip_reason
+
+
+def test_qfq_prevents_stock_split_false_knife() -> None:
+    """A 2-for-1 split on raw prices looks like a -50% knife; QFQ restores the bull stack."""
+    from src.market_pick.scan import apply_qfq_to_frame
+    from src.monitor.trend_regime import classify_structure
+
+    days = pd.bdate_range("2024-01-02", periods=160)
+    # Steadily rising true price from 20 -> 36, with a 2-for-1 split at bar 130.
+    true_close = [20.0 + 0.1 * i for i in range(160)]
+    raw_close = [p if i < 130 else p / 2.0 for i, p in enumerate(true_close)]
+    adj_factor = pd.Series([1.0 if i < 130 else 2.0 for i in range(160)], index=days)
+    raw_df = pd.DataFrame(
+        {"open": raw_close, "high": raw_close, "low": raw_close, "close": raw_close},
+        index=days,
+    )
+    # Unadjusted close falsely looks bearish.
+    assert classify_structure(raw_df["close"]).regime == "bear"
+    # QFQ keeps latest bar at its raw tape price and restores the true bull stack.
+    qfq_df = apply_qfq_to_frame(raw_df, adj_factor)
+    assert float(qfq_df["close"].iloc[-1]) == pytest.approx(raw_close[-1])
+    assert classify_structure(qfq_df["close"]).regime == "bull"
+
+
+def test_duplicate_parent_child_boards_and_history_deltas(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    # Seed a prior snapshot where BK1615 was rank 5 (rs=0.20)
+    save_day_snapshot(
+        MarketPickResult(
+            as_of="2024-01-01",
+            scanned_at="2024-01-01T00:00:00+00:00",
+            market_regime="chop",
+            stance="full",
+            boards=[
+                BoardScore(
+                    bk="BK1615",
+                    name="银行",
+                    board_type="industry",
+                    classified=10,
+                    rs_share=0.20,
+                    knife_share=0.10,
+                    rank=5,
+                )
+            ],
+        )
+    )
+    idx = pd.bdate_range("2023-05-01", periods=160)
+    market_df = pd.DataFrame({"close": [4000.0 + (i % 5) for i in range(160)]}, index=idx)
+    bull_df = pd.DataFrame({"close": [10.0 + 0.1 * i for i in range(160)]}, index=idx)
+    syms = [f"60{i:04d}.SH" for i in range(10)]
+    data = {CSI300: market_df, **{s: bull_df.copy() for s in syms}}
+
+    boards = [
+        BoardUniverse("BK1615", "银行", "industry", list(syms)),
+        BoardUniverse("BK0475", "银行Ⅱ", "industry", list(syms)),
+    ]
+    res = run_market_pick_scan(
+        as_of=date(2024, 1, 2),
+        boards=boards,
+        fetch_ohlcv=lambda s, *a: ({k: data[k] for k in s if k in data}, {}),
+    )
+    by_bk = {b.bk: b for b in res.boards}
+    assert by_bk["BK1615"].same_stats_as is None
+    assert by_bk["BK0475"].same_stats_as == "BK1615"
+    assert res.delta_baseline_as_of == "2024-01-01"
+    # Rank jumped from #5 to #1 (+4), RS share jumped from 0.20 to 1.00 (+0.80)
+    assert by_bk["BK1615"].rank_delta == 4
+    assert by_bk["BK1615"].rs_delta == pytest.approx(0.80)
+
+
+def test_inspect_board_members_offline_drill_down(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lake_bars
+) -> None:
+    from src.market_pick.scan import inspect_board_members
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    cache = _use_tmp_cache(monkeypatch, tmp_path)
+    as_of = date(2024, 1, 2)
+    member_dir = cache / "members" / as_of.isoformat()
+    member_dir.mkdir(parents=True)
+    (member_dir / "BK1615.json").write_text('["600001.SH", "600002.SH"]', encoding="utf-8")
+
+    save_day_snapshot(
+        MarketPickResult(
+            as_of=as_of.isoformat(),
+            scanned_at="2024-01-02T00:00:00+00:00",
+            market_regime="chop",
+            boards=[BoardScore(bk="BK1615", name="金属铜", board_type="industry")],
+        )
+    )
+    idx = pd.bdate_range("2023-05-01", periods=160)
+    lake_bars(
+        {
+            CSI300: pd.DataFrame({"close": [4000.0 + (i % 5) for i in range(160)]}, index=idx),
+            "600001.SH": pd.DataFrame({"close": [10.0 + 0.1 * i for i in range(160)]}, index=idx),
+            "600002.SH": pd.DataFrame({"close": [30.0 - 0.1 * i for i in range(160)]}, index=idx),
+        },
+        {CSI300: "tushare", "600001.SH": "tushare", "600002.SH": "tushare"},
+    )
+    detail = inspect_board_members("BK1615", as_of=as_of)
+    assert detail["name"] == "金属铜"
+    assert detail["counts"]["rs"] == 1
+    assert detail["counts"]["knife"] == 1
+    assert detail["members"][0]["symbol"] == "600001.SH"
+    assert detail["members"][0]["bucket"] == "rs"
+    assert detail["members"][1]["symbol"] == "600002.SH"
+    assert detail["members"][1]["bucket"] == "knife"
+
 

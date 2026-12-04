@@ -294,6 +294,10 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(body),
     }),
+  refreshMyPortfolio: () =>
+    request<{ portfolio: MyPortfolio; board: MonitorBoard }>(`/monitor/my-portfolio/refresh`, {
+      method: "POST",
+    }),
   requestMonitorAdvisory: (body: { symbol: string; user_note?: string; use_llm?: boolean }) =>
     request<MonitorAdvisoryReport>(`/monitor/advisory`, {
       method: "POST",
@@ -307,15 +311,26 @@ export const api = {
       body: JSON.stringify(body),
     }),
   getMarketPick: () => request<MarketPickBoard>(`/market-pick`),
-  scanMarketPick: (body: { force?: boolean } = {}) =>
+  getMarketPickStatus: () => request<MarketPickStatus>(`/market-pick/status`),
+  scanMarketPick: (body: { force?: boolean; refresh_lists?: boolean; as_of?: string } = {}) =>
     request<MarketPickBoard>(`/market-pick/scan`, {
       method: "POST",
-      body: JSON.stringify({ force: Boolean(body.force) }),
+      body: JSON.stringify({
+        force: Boolean(body.force),
+        ...(body.refresh_lists ? { refresh_lists: true } : {}),
+        ...(body.as_of ? { as_of: body.as_of } : {}),
+      }),
     }),
   listMarketPickHistory: (limit = 30) =>
     request<MarketPickHistorySummary[]>(`/market-pick/history?limit=${limit}`),
   getMarketPickHistoryDay: (asOf: string) =>
     request<MarketPickResult>(`/market-pick/history/${encodeURIComponent(asOf)}`),
+  getMarketPickBoardMembers: (bk: string, asOf?: string) => {
+    const q = asOf ? `?as_of=${encodeURIComponent(asOf)}` : "";
+    return request<MarketPickBoardMembersResponse>(
+      `/market-pick/boards/${encodeURIComponent(bk)}/members${q}`,
+    );
+  },
   getSectorPick: () => request<SectorPickBoard>(`/sector-pick`),
   getSectorWindCards: (keys?: string[]) =>
     request<SectorWindCardsResponse>(`/sector-pick/wind-cards`, {
@@ -386,13 +401,20 @@ export const api = {
   },
   /** CSI 300 ETF-OI series + the daily subscription tape (capital-flow page). */
   getEtfOi: (
-    params: { window?: number; mcap_mode?: CapitalMcapMode; codes?: string; refresh?: boolean } = {},
+    params: {
+      window?: number;
+      mcap_mode?: CapitalMcapMode;
+      codes?: string;
+      refresh?: boolean;
+      revalidate?: boolean;
+    } = {},
   ) => {
     const q = new URLSearchParams();
     q.set("window", String(params.window ?? 120));
     if (params.mcap_mode) q.set("mcap_mode", params.mcap_mode);
     if (params.codes) q.set("codes", params.codes);
     if (params.refresh) q.set("refresh", "true");
+    if (params.revalidate) q.set("revalidate", "true");
     return request<CapitalEtfOiReport>(`/capital/etf-oi?${q.toString()}`);
   },
   getCapitalUniverse: () => request<CapitalUniverse>(`/capital/universe`),
@@ -1119,6 +1141,7 @@ export interface PlannedOrderRow {
     | "stop_exit"
     | "signal_exit"
     | "hold_keep"
+    | "hold_external"
     | "slot_full_watch"
     | "skip_small_delta"
     | string;
@@ -1138,8 +1161,13 @@ export interface PlannedOrderRow {
   max_loss_capital_pct?: number | null;
   held_shares: number;
   sellable_shares: number;
+  today_sellable_shares?: number;
   cost_price?: number | null;
   unrealized_pnl_pct?: number | null;
+  prev_close?: number | null;
+  price_source?: "live" | "close" | "cost_fallback" | string;
+  in_strategy_universe?: boolean;
+  matched_strategy_run_id?: string | null;
   stars?: number | null;
   board_name?: string | null;
   broker_tip: string;
@@ -1169,6 +1197,7 @@ export interface RealPositionItem {
   name?: string;
   buy_date?: string;
   stop_price?: number | null;
+  strategy_run_id?: string;
   note?: string;
 }
 
@@ -1355,6 +1384,8 @@ export interface CapitalPoint {
   flow_bp?: number | null;
   fund_count: number;
   missing_count: number;
+  /** Share of today's AUM included in net_flow (1 = every fund published). */
+  flow_coverage?: number | null;
   /** True when at least one fund's shares were carried forward. */
   provisional: boolean;
 }
@@ -1436,6 +1467,7 @@ export interface CapitalEtfOiReport {
   provisional: boolean;
   universe_size: number;
   cached: boolean;
+  stale?: boolean;
 }
 
 export interface CapitalUniverseFund {
@@ -1782,6 +1814,27 @@ export interface MarketPickBoardScore {
   skip_reason?: string | null;
   catalog_key?: string | null;
   catalog_name?: string | null;
+  same_stats_as?: string | null;
+  rank_delta?: number | null;
+  rs_delta?: number | null;
+}
+
+export interface MarketPickBreadth {
+  as_of: string;
+  sample_size: number;
+  sufficient_sample: boolean;
+  adv_ratio?: number | null;
+  above_ma20_ratio?: number | null;
+  limit_up_count?: number;
+  limit_down_count?: number;
+  prev_limit_up_count?: number;
+  prev_limit_up_premium?: number | null;
+  volume_ma20_ratio?: number | null;
+  median_return?: number | null;
+  state: "warm" | "neutral" | "cold" | string;
+  stance_cap: "full" | "half_watch" | "none" | string;
+  score?: number;
+  summary?: string;
 }
 
 export interface MarketPickResult {
@@ -1805,8 +1858,59 @@ export interface MarketPickResult {
    * `lake+network` (stored history plus a tail pull), `network` (nothing stored).
    */
   bars_source?: "lake" | "lake+network" | "network" | string | null;
+  provisional?: boolean;
+  price_basis?: "qfq" | "raw" | string | null;
+  delta_baseline_as_of?: string | null;
   boards: MarketPickBoardScore[];
   horizons?: IndexHorizons | null;
+  breadth?: MarketPickBreadth | null;
+}
+
+export interface MarketPickStatus {
+  scanning: boolean;
+  warm_running: boolean;
+  clist_ready: boolean;
+  cooldown_remaining_s: number;
+  trip_count_today: number;
+  probe_fails_today: number;
+  max_probes_per_day: number;
+  board_list_date?: string | null;
+  list_ttl_days: number;
+  total_boards_cached: number;
+  boards_with_members: number;
+  member_coverage_cached: number;
+  bulk_checkpoint_pages: number;
+}
+
+export interface MarketPickBoardMember {
+  symbol: string;
+  bucket: "rs" | "dip" | "knife" | "other" | "unclassified" | string;
+  stock_regime?: string | null;
+  swing?: string | null;
+  action?: string | null;
+  close?: number | null;
+  ret_20d?: number | null;
+  mom120?: number | null;
+  bias_ma20?: number | null;
+}
+
+export interface MarketPickBoardMembersResponse {
+  bk: string;
+  name: string;
+  board_type: string;
+  as_of: string;
+  market_regime?: string | null;
+  price_basis?: string | null;
+  total_members: number;
+  classified: number;
+  counts: {
+    rs?: number;
+    dip?: number;
+    knife?: number;
+    other?: number;
+    unclassified?: number;
+  };
+  members: MarketPickBoardMember[];
 }
 
 export interface MarketPickBoard {

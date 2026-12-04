@@ -129,11 +129,61 @@ def test_missing_shares_mark_day_provisional(monkeypatch):
     last = report.points[-1]
     assert last.provisional is True
     assert last.missing_count == 1
-    assert last.net_flow is None
+    # 510300 shares are unchanged, so the disclosed flow is zero — not a fake
+    # redemption of the SZ fund whose file has not arrived.
+    assert last.net_flow == pytest.approx(0.0)
+    assert last.flow_coverage == pytest.approx(440e8 / (440e8 + 75e8))
     # AUM carries the last observed shares instead of dropping the fund.
     assert last.aum == pytest.approx(440e8 + 75e8)
+    stale = next(fund for fund in report.funds if fund.code == "159919")
+    assert stale.stale is True
+    assert stale.net_flow is None
     assert report.provisional is True
-    assert any("待披露" in w or "未披露" in w for w in report.warnings)
+    assert any("未披露" in w for w in report.warnings)
+
+
+def test_partial_flow_counts_only_disclosed_funds(monkeypatch):
+    """SSE can publish a session before SZSE. The tape must show that inflow."""
+    sse = {
+        DAYS[0]: {"510300": 100e8},
+        DAYS[1]: {"510300": 110e8},
+        DAYS[2]: {"510300": 120e8},
+    }
+    szse = {DAYS[0]: {"159919": 50e8}, DAYS[1]: {"159919": 50e8}}
+    navs = {
+        "510300": {DAYS[0]: 4.0, DAYS[1]: 4.4, DAYS[2]: 4.0},
+        "159919": {DAYS[0]: 1.5, DAYS[1]: 1.65, DAYS[2]: 1.5},
+    }
+    _patch_sources(monkeypatch, sse, szse, navs)
+    report = build_series(window=20, codes="510300,159919")
+
+    last = report.points[-1]
+    # +10 亿 shares on 510300, priced at the previous NAV of 4.4. 159919 is excluded.
+    assert last.net_flow == pytest.approx(44e8)
+    disclosed_aum = 120e8 * 4.0
+    carried_aum = 50e8 * 1.5
+    assert last.flow_coverage == pytest.approx(disclosed_aum / (disclosed_aum + carried_aum))
+    fresh = next(fund for fund in report.funds if fund.code == "510300")
+    assert fresh.net_flow == pytest.approx(44e8)
+    assert fresh.stale is False
+
+
+def test_stale_market_cap_still_builds_the_tape(monkeypatch):
+    sse = {day: {"510300": 100e8} for day in DAYS}
+    szse = {day: {"159919": 50e8} for day in DAYS}
+    navs = {
+        "510300": {day: 4.0 for day in DAYS},
+        "159919": {day: 1.5 for day in DAYS},
+    }
+    _patch_sources(monkeypatch, sse, szse, navs)
+    monkeypatch.setattr(
+        sources,
+        "csi300_market_cap",
+        lambda close: {**MCAP, "stale": True, "as_of": "2026-01-06"},
+    )
+    report = build_series(window=20, codes="510300,159919")
+    assert report.points[-1].net_flow == pytest.approx(0.0)
+    assert any("沿用" in warning for warning in report.warnings)
 
 
 def test_stats_helpers():

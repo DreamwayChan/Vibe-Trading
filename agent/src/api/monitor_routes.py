@@ -389,6 +389,7 @@ class RealPositionBody(BaseModel):
     name: str = ""
     buy_date: str = ""
     stop_price: Optional[float] = None
+    strategy_run_id: str = ""
     note: str = ""
 
 
@@ -413,6 +414,67 @@ class DailyCloseRequest(BaseModel):
     as_of: Optional[str] = None
     with_market_pick: bool = False
     settle_paper_book: bool = True
+
+
+def _sync_board_trade_plan(
+    config: MonitorConfig,
+    *,
+    portfolio: Any | None = None,
+    fetch_live: bool = False,
+) -> MonitorConfig:
+    """Keep ``config.trade_plan`` synchronized with global ``my_portfolio`` across strategy switches."""
+    from datetime import date
+    from src.monitor.advisory import _infer_as_of
+    from src.monitor.conviction import ConvictionSummary, build_conviction_summary
+    from src.monitor.my_portfolio import load_my_portfolio
+    from src.monitor.scan import _next_session_offline
+    from src.monitor.trade_plan import build_trade_plan
+
+    try:
+        book = portfolio if portfolio is not None else load_my_portfolio()
+        if not book.positions and config.trade_plan is None:
+            return config
+
+        inferred = _infer_as_of(config)
+        latest_buy = max((p.buy_date for p in book.positions if p.buy_date), default="")
+        today_iso = date.today().isoformat()
+        as_of = max(inferred, latest_buy, today_iso) if book.positions else inferred
+        try:
+            exec_day = _next_session_offline(date.fromisoformat(as_of[:10]))
+        except ValueError:
+            exec_day = as_of
+
+        conv = (
+            ConvictionSummary.from_dict(config.conviction)
+            if isinstance(config.conviction, dict)
+            else None
+        )
+        if conv is None or conv.max_focus != book.max_positions:
+            existing_breadth = (
+                (config.conviction or {}).get("breadth")
+                if isinstance(config.conviction, dict)
+                else None
+            )
+            conv = build_conviction_summary(
+                config,
+                as_of=as_of,
+                breadth=existing_breadth,
+                max_focus=book.max_positions,
+            )
+            config.conviction = conv.to_dict()
+
+        plan = build_trade_plan(
+            config,
+            as_of=as_of,
+            exec_session=exec_day,
+            conviction=conv,
+            portfolio=book,
+            fetch_live_for_positions=fetch_live,
+        )
+        config.trade_plan = plan.to_dict()
+    except Exception as exc:  # noqa: BLE001 — fail-soft on advisory sync
+        logger.warning("trade_plan sync skipped: %s", exc)
+    return config
 
 
 def _display_holdings(holdings, decision):
@@ -579,7 +641,8 @@ def register_monitor_routes(
 
     @app.get("/monitor", response_model=MonitorResponse, dependencies=[Depends(require_auth)])
     async def get_monitor() -> MonitorResponse:
-        return _to_response(load_monitor())
+        config = _sync_board_trade_plan(load_monitor(), fetch_live=False)
+        return _to_response(config)
 
     @app.put("/monitor", response_model=MonitorResponse, dependencies=[Depends(require_auth)])
     async def put_monitor(body: UpdateMonitorRequest) -> MonitorResponse:
@@ -588,6 +651,7 @@ def register_monitor_routes(
             config = _apply_update(config, body)
         except MonitorScanError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        config = _sync_board_trade_plan(config, fetch_live=False)
         save_monitor(config)
         _sync_scheduled_job(config)
         return _to_response(config)
@@ -948,35 +1012,33 @@ def register_monitor_routes(
     )
     async def put_my_portfolio(body: UpdateMyPortfolioRequest) -> Dict[str, Any]:
         """Save real-account capital/holdings and instantly recompute the board's trade plan."""
-        from src.monitor.advisory import _infer_as_of, _infer_exec_day
-        from src.monitor.conviction import ConvictionSummary, build_conviction_summary
         from src.monitor.my_portfolio import MyPortfolio, save_my_portfolio
-        from src.monitor.trade_plan import build_trade_plan
 
         portfolio = save_my_portfolio(MyPortfolio.from_dict(body.model_dump()))
-        config = load_monitor()
+        config = _sync_board_trade_plan(load_monitor(), portfolio=portfolio, fetch_live=False)
         try:
-            as_of = _infer_as_of(config)
-            exec_day = _infer_exec_day(config, as_of)
-            existing_breadth = (config.conviction or {}).get("breadth") if isinstance(config.conviction, dict) else None
-            conv = build_conviction_summary(
-                config,
-                as_of=as_of,
-                breadth=existing_breadth,
-                max_focus=portfolio.max_positions,
-            )
-            plan = build_trade_plan(
-                config,
-                as_of=as_of,
-                exec_session=exec_day,
-                conviction=conv,
-                portfolio=portfolio,
-            )
-            config.conviction = conv.to_dict()
-            config.trade_plan = plan.to_dict()
             save_monitor(config)
         except Exception as exc:  # noqa: BLE001 — portfolio save still succeeded
-            logger.warning("trade_plan recompute on portfolio update skipped: %s", exc)
+            logger.warning("trade_plan save on portfolio update skipped: %s", exc)
+        return {
+            "portfolio": portfolio.to_dict(),
+            "board": _to_response(config).model_dump(),
+        }
+
+    @app.post(
+        "/monitor/my-portfolio/refresh",
+        dependencies=[Depends(require_auth)],
+    )
+    async def post_refresh_my_portfolio() -> Dict[str, Any]:
+        """Fetch realtime quotes + lake OHLCV for real positions and update trade_plan."""
+        from src.monitor.my_portfolio import load_my_portfolio
+
+        portfolio = load_my_portfolio()
+        config = _sync_board_trade_plan(load_monitor(), portfolio=portfolio, fetch_live=True)
+        try:
+            save_monitor(config)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("trade_plan save on portfolio refresh skipped: %s", exc)
         return {
             "portfolio": portfolio.to_dict(),
             "board": _to_response(config).model_dump(),
@@ -993,7 +1055,7 @@ def register_monitor_routes(
         symbol = str(body.symbol or "").strip()
         if not symbol:
             raise HTTPException(status_code=400, detail="symbol is required")
-        config = load_monitor()
+        config = _sync_board_trade_plan(load_monitor(), fetch_live=False)
         report = generate_symbol_advisory(
             config,
             symbol,

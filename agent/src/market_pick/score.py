@@ -1,10 +1,12 @@
 """Rank Eastmoney boards by dual-track RS vs knife share.
 
 The table is the observation map (RS − knife from each name's own MA stack).
-The recommended pick walks that order and skips boards below their own
-EW/MA20, plus catalog recipes whose already-run book is empty or leftover.
-Index bull demotes the whole table to watch-only; index bear recommends
-nothing new — it must not blank the RS/knife columns.
+The recommended pick walks that order and skips price-tag tautology boards,
+boards below their own equal-weight MA20, plus catalog recipes whose same-day
+book is empty or leftover. Index bear recommends nothing new — it must not
+blank the RS/knife columns. Index bull aligns with the whole-market climate
+(supportive rather than applying a legacy small-cap thematic-book penalty to
+all ~1,000 industries and concepts).
 """
 
 from __future__ import annotations
@@ -12,6 +14,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 
+from src.market_pick.boards import PRICE_TAG_BOARD_NAMES
 from src.market_pick.models import BoardScore, Stance
 from src.sector_pick.catalog import catalog_key_for_board, recipe_by_key
 
@@ -19,9 +22,10 @@ logger = logging.getLogger(__name__)
 
 # Boards with too few classifiable names are shown but cannot be the pick.
 MIN_CLASSIFIED = 8
-# Same constant on every row when CSI 300 is bull — order stays RS−knife,
-# displayed scores sit a full timing-gap below a chop tape.
-BULL_PENALTY = 1.0
+# Legacy constant kept at 0.0 for import compatibility: market-pick is a
+# whole-market radar (banks, coal, semiconductors, etc.), so CSI 300 bull is
+# supportive rather than penalized by a narrow thematic-book prior.
+BULL_PENALTY = 0.0
 
 
 @dataclass
@@ -89,10 +93,8 @@ def assign_board_scores(
         return None, "none"
     tradable = [row for row in ranked if not row.skip_reason]
     if not tradable:
-        return None, "none" if market_regime != "chop" else "half_watch"
+        return None, "half_watch"
     winner = tradable[0]
-    if market_regime == "bull":
-        return winner, "half_watch"
     return winner, "full"
 
 
@@ -104,11 +106,13 @@ def recommend_skip(
     """Why this row cannot be the day's recommended pick. None = eligible.
 
     Missing timing / missing catalog snapshot fail-open so a sparse first
-    scan still has a tape winner. Explicit below-MA20 or an empty bound
-    book fail-closed.
+    scan still has a tape winner. Explicit price-tag boards, below-MA20 or an
+    empty bound book fail-closed.
     """
     if row.classified < MIN_CLASSIFIED:
         return f"可分类不足 {MIN_CLASSIFIED} 只"
+    if row.name in PRICE_TAG_BOARD_NAMES:
+        return "价格结果标签板（仅观察）"
     # Own-board equal-weight vs MA20 — RS vs CSI 300 is not a buy signal
     # when the board itself is still below its moving average.
     if row.timing_mult is not None and float(row.timing_mult) < 1.0:
@@ -141,12 +145,17 @@ def build_reason(
     market_regime: str | None,
     map_row: BoardScore | None = None,
     horizons: dict | None = None,
+    breadth_summary: str | None = None,
+    breadth_capped: bool = False,
 ) -> str:
     """One-line Chinese copy for the hero card."""
     prefix = _regime_prefix(market_regime, horizons=horizons)
     if market_regime == "bear":
-        return prefix
+        return f"{prefix} ｜ {breadth_summary}" if breadth_summary else prefix
     if winner is None or stance == "none":
+        if breadth_capped and breadth_summary:
+            obs = f"（观察第一 {map_row.name}，仅作观察不新开）" if map_row is not None else ""
+            return f"{prefix}全市场宽度触发防守上限，今天先别买新的{obs}。{breadth_summary}"
         if market_regime is None:
             return prefix + "沪深300 未分类：只展示、不推多。请刷新或检查行情缓存。"
         if map_row is not None and map_row.skip_reason:
@@ -160,12 +169,14 @@ def build_reason(
     knife = winner.knife_share * 100 if winner.knife_share is not None else 0.0
     bits = [f"强势 {rs:.0f}%", f"刀口 {knife:.0f}%", f"可分类 {winner.classified} 只"]
     if stance == "half_watch":
-        bits.append("半仓/观望，不加仓")
+        bits.append("市场分化/半仓观望")
     text = prefix + f"{winner.name}：" + "；".join(bits)
     if winner.catalog_name:
-        text += f"。已有最优回测「{winner.catalog_name}」，可去优选板块跟踪。"
+        text += f"。已有研究配方「{winner.catalog_name}」，可去优选板块对照。"
     if map_row is not None and map_row.bk != winner.bk and map_row.skip_reason:
         text += f"。观察第一 {map_row.name} 已跳过（{map_row.skip_reason}）"
+    if breadth_capped and breadth_summary:
+        text += f" ｜ {breadth_summary}"
     return text
 
 
@@ -175,12 +186,12 @@ def load_catalog_gates(as_of: str) -> dict[str, CatalogBookGate]:
     Fail-soft: a missing store must not abort the tape screen.
     """
     gates: dict[str, CatalogBookGate] = {}
-    _merge_sector_pick_gates(gates)
+    _merge_sector_pick_gates(gates, as_of)
     _merge_monitor_gates(gates, as_of)
     return gates
 
 
-def _merge_sector_pick_gates(gates: dict[str, CatalogBookGate]) -> None:
+def _merge_sector_pick_gates(gates: dict[str, CatalogBookGate], as_of: str) -> None:
     try:
         from src.sector_pick.store import load_state
     except Exception as exc:  # noqa: BLE001 — tape screen still ranks
@@ -191,7 +202,7 @@ def _merge_sector_pick_gates(gates: dict[str, CatalogBookGate]) -> None:
     except Exception as exc:  # noqa: BLE001
         logger.debug("market-pick sector-pick state unreadable: %s", exc)
         return
-    if result is None:
+    if result is None or str(getattr(result, "as_of", "") or "") != as_of:
         return
     for row in result.sectors:
         if row.book_healthy is None and row.holding_count is None:
@@ -247,7 +258,7 @@ def _decision_is_wait_flat(decision: object | None) -> tuple[bool, str | None]:
 
 def _regime_prefix(market_regime: str | None, horizons: dict | None = None) -> str:
     if market_regime == "bull":
-        return "沪深300中期偏多：这批主题票不加仓。"
+        return "沪深300中期偏多：大盘顺风，优先看相对强势且站上 MA20 的前排主线。"
     if market_regime == "bear":
         long_leg = ""
         if isinstance(horizons, dict):

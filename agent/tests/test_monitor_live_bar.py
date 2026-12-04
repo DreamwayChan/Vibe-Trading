@@ -268,3 +268,30 @@ def test_scan_marks_provisional_when_overlay_applies(
     assert row.price == pytest.approx(10.5)
     assert row.action == "buy"
     assert "[provisional same-day]" in row.reason
+
+
+def test_large_batch_prefers_tencent_before_serial_eastmoney(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multi-symbol scans must use batched Tencent/Sina before single-symbol Eastmoney."""
+    eastmoney_calls: list[str] = []
+
+    def track_em(symbol: str):
+        eastmoney_calls.append(symbol)
+        return None
+
+    def fake_tencent(symbols: list[str]):
+        return {
+            s: LiveQuote(last=10.0, open=9.9, high=10.1, low=9.8, source="tencent")
+            for s in symbols
+        }
+
+    monkeypatch.setattr(live_bar, "_quote_eastmoney", track_em)
+    monkeypatch.setattr(live_bar, "_quote_tencent_batch", fake_tencent)
+    monkeypatch.setattr(live_bar, "_quote_sina_batch", lambda symbols: {})
+
+    syms = [f"60000{i}.SH" for i in range(10)]
+    out = fetch_live_quotes(syms)
+    assert all(out[s] is not None and out[s].source == "tencent" for s in syms)
+    assert eastmoney_calls == []
+

@@ -73,6 +73,11 @@ class BoardScore:
     skip_reason: str | None = None
     catalog_key: str | None = None
     catalog_name: str | None = None
+    # Parent/child board whose constituent statistics are identical to this row.
+    same_stats_as: str | None = None
+    # Change vs prior baseline snapshot: positive = improved rank / higher RS share.
+    rank_delta: int | None = None
+    rs_delta: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -110,6 +115,9 @@ class BoardScore:
             skip_reason=_optional_str(raw.get("skip_reason")),
             catalog_key=_optional_str(raw.get("catalog_key")),
             catalog_name=_optional_str(raw.get("catalog_name")),
+            same_stats_as=_optional_str(raw.get("same_stats_as")),
+            rank_delta=_optional_int(raw.get("rank_delta")),
+            rs_delta=_optional_float(raw.get("rs_delta")),
         )
 
 
@@ -138,6 +146,12 @@ class MarketPickResult:
     # (nothing stored for the window). None on old snapshots and on scans whose
     # fetcher was injected, where the provenance was never observed.
     bars_source: str | None = None
+    # True when same-day intraday live quotes were overlaid onto T-1 settled bars.
+    provisional: bool = False
+    # "qfq" when lake adj_factor forward-adjustment was applied; "raw" otherwise.
+    price_basis: str | None = None
+    # Prior snapshot date used to compute per-board rank_delta / rs_delta.
+    delta_baseline_as_of: str | None = None
     boards: list[BoardScore] = field(default_factory=list)
     # Short / medium / long CSI 300 split. Medium == market_regime.
     horizons: dict[str, Any] | None = None
@@ -160,6 +174,9 @@ class MarketPickResult:
             "member_coverage": self.member_coverage,
             "degraded_reason": self.degraded_reason,
             "bars_source": self.bars_source,
+            "provisional": self.provisional,
+            "price_basis": self.price_basis,
+            "delta_baseline_as_of": self.delta_baseline_as_of,
             "boards": [row.to_dict() for row in self.boards],
         }
         if self.horizons:
@@ -200,6 +217,9 @@ class MarketPickResult:
             member_coverage=_optional_float(raw.get("member_coverage")),
             degraded_reason=_optional_str(raw.get("degraded_reason")),
             bars_source=_bars_source(raw.get("bars_source")),
+            provisional=bool(raw.get("provisional", False)),
+            price_basis=_optional_str(raw.get("price_basis")),
+            delta_baseline_as_of=_optional_str(raw.get("delta_baseline_as_of")),
             boards=boards,
             horizons=raw.get("horizons") if isinstance(raw.get("horizons"), dict) else None,
             breadth=raw.get("breadth") if isinstance(raw.get("breadth"), dict) else None,

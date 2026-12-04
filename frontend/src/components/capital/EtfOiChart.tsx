@@ -46,7 +46,8 @@ export function EtfOiChart({ points, height = 420, showIndex = true }: Props) {
     const oiMa = movingAverage(oi, 20);
     const index = points.map((p) => p.index_close ?? null);
     const flow = points.map((p) => (p.net_flow == null ? null : Number((p.net_flow / 1e8).toFixed(2))));
-    return { dates, oi, oiMa, index, flow, lookup: new Map(points.map((p) => [p.date, p])) };
+    const partial = points.map((p) => Boolean(p.provisional && p.net_flow != null));
+    return { dates, oi, oiMa, index, flow, partial, lookup: new Map(points.map((p) => [p.date, p])) };
   }, [points]);
 
   useEffect(() => {
@@ -98,7 +99,11 @@ export function EtfOiChart({ points, height = 420, showIndex = true }: Props) {
           const yi = (value?: number | null) =>
             value == null ? "—" : `${(value / 1e8).toFixed(1)}`;
           const rows: string[] = [`<b>${day}</b>`];
-          if (point.provisional) {
+          if (point.provisional && point.net_flow != null && point.flow_coverage != null) {
+            rows.push(
+              `<span style="color:${theme.warningColor}">${t("capitalFlow.coverageHint", { pct: Math.round(point.flow_coverage * 100) })}</span>`,
+            );
+          } else if (point.provisional) {
             rows.push(`<span style="color:${theme.warningColor}">${t("capitalFlow.pendingBadge")}</span>`);
           }
           rows.push(
@@ -263,7 +268,7 @@ export function EtfOiChart({ points, height = 420, showIndex = true }: Props) {
           type: "bar",
           xAxisIndex: 1,
           yAxisIndex: 2,
-          data: built.flow.map((value) => ({
+          data: built.flow.map((value, index) => ({
             value,
             itemStyle: {
               color:
@@ -272,7 +277,7 @@ export function EtfOiChart({ points, height = 420, showIndex = true }: Props) {
                   : value >= 0
                     ? inflowColor
                     : outflowColor,
-              opacity: value == null ? 0 : 0.85,
+              opacity: value == null ? 0 : built.partial[index] ? 0.45 : 0.85,
             },
           })),
           barMaxWidth: 12,

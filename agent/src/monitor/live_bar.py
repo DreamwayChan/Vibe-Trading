@@ -23,12 +23,14 @@ import logging
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date
 from typing import Any
 
 import pandas as pd
 import requests
+from requests.adapters import HTTPAdapter
 
 from backtest.loaders.source_health import (
     is_cooling_down,
@@ -56,9 +58,18 @@ _CACHE_TTL_S = 45.0
 # Kept for tests — mirrors source_health's trip threshold.
 _EASTMONEY_FAIL_THRESHOLD = 3
 # Tencent / Sina accept comma-joined lists; keep batches modest for URL length.
-_BATCH_SIZE = 60
+_BATCH_SIZE = 80
+# Parallelism for large whole-market batch fetches (e.g., ~4600 market-pick symbols).
+_BATCH_WORKERS = 6
+# Above this many symbols, batched providers (Tencent/Sina) run before single-symbol
+# Eastmoney so a full-market scan finishes in seconds instead of firing thousands of
+# serial Eastmoney calls and tripping its IP WAF.
+_BATCH_FIRST_THRESHOLD = 4
+# Never let single-symbol Eastmoney loop over thousands of names if batch feeds are down.
+_EASTMONEY_MAX_SERIAL_SYMBOLS = 20
 # Live-quote providers; order is reshuffled by host health each call.
 _A_SHARE_QUOTE_PROVIDERS = ("eastmoney", "tencent", "sina")
+_A_SHARE_BATCH_PROVIDERS = ("tencent", "sina")
 
 
 @dataclass(frozen=True)
@@ -76,6 +87,8 @@ class LiveQuote:
 
 _CACHE_LOCK = threading.Lock()
 _QUOTE_CACHE: dict[str, tuple[float, LiveQuote]] = {}
+# Session-sticky last known quote per symbol (survives >45s TTL for offline board switches).
+_RECENT_QUOTES: dict[str, LiveQuote] = {}
 
 _SESSION_LOCK = threading.Lock()
 _DIRECT_SESSION: requests.Session | None = None
@@ -119,12 +132,26 @@ def fetch_live_quotes(symbols: list[str]) -> dict[str, LiveQuote | None]:
     if not pending:
         return out
 
-    # Prefer recently-reachable hosts so a dead Eastmoney path does not burn
-    # a serial timeout on every symbol before Tencent/Sina get a chance.
-    for provider in prefer_order(_A_SHARE_QUOTE_PROVIDERS):
+    # Prefer recently-reachable hosts so a dead path does not burn timeouts.
+    # For multi-symbol batches (like Market Pick's ~4,600 symbols), always try
+    # batch-capable Tencent/Sina BEFORE single-symbol Eastmoney so we finish in
+    # seconds and never hammer Eastmoney's WAF with thousands of serial GETs.
+    if len(pending) > _BATCH_FIRST_THRESHOLD:
+        order = list(prefer_order(_A_SHARE_BATCH_PROVIDERS)) + ["eastmoney"]
+    else:
+        order = list(prefer_order(_A_SHARE_QUOTE_PROVIDERS))
+
+    for provider in order:
         if not pending:
             break
         if provider == "eastmoney":
+            if len(pending) > _EASTMONEY_MAX_SERIAL_SYMBOLS:
+                logger.info(
+                    "skipping serial eastmoney quote fallback for %d symbols (limit %d)",
+                    len(pending),
+                    _EASTMONEY_MAX_SERIAL_SYMBOLS,
+                )
+                continue
             pending = _fill_from_eastmoney(pending, out)
         elif provider == "tencent":
             pending = _fill_from_tencent(pending, out)
@@ -271,7 +298,23 @@ def reset_live_quote_state_for_tests() -> None:
     """Clear cache + shared source-health breakers (test helper only)."""
     with _CACHE_LOCK:
         _QUOTE_CACHE.clear()
+        _RECENT_QUOTES.clear()
     _reset_source_health()
+
+
+def get_recent_quote(symbol: str, *, as_of_iso: str | None = None) -> LiveQuote | None:
+    """Return an already-fetched quote from memory without network I/O."""
+    norm = _norm_symbol(symbol)
+    if not norm:
+        return None
+    with _CACHE_LOCK:
+        hit = _QUOTE_CACHE.get(norm)
+        if hit is not None:
+            return hit[1]
+        sticky = _RECENT_QUOTES.get(norm)
+        if sticky is not None and (as_of_iso is None or sticky.as_of == as_of_iso):
+            return sticky
+    return None
 
 
 def _norm_symbol(symbol: str) -> str:
@@ -301,6 +344,9 @@ def _direct_session() -> requests.Session:
             session.trust_env = False
             session.proxies = {}
             session.headers.update({"User-Agent": _DEFAULT_UA})
+            adapter = HTTPAdapter(pool_connections=12, pool_maxsize=12)
+            session.mount("https://", adapter)
+            session.mount("http://", adapter)
             _DIRECT_SESSION = session
         return _DIRECT_SESSION
 
@@ -321,6 +367,7 @@ def _cache_get(symbol: str) -> LiveQuote | None:
 def _cache_put(symbol: str, quote: LiveQuote) -> None:
     with _CACHE_LOCK:
         _QUOTE_CACHE[symbol] = (time.monotonic(), quote)
+        _RECENT_QUOTES[symbol] = quote
 
 
 def _eastmoney_is_open() -> bool:
@@ -406,6 +453,56 @@ def _chunks(items: list[str], size: int) -> list[list[str]]:
     return [items[i : i + size] for i in range(0, len(items), size)]
 
 
+def _fetch_tencent_chunk(
+    batch: list[str], code_to_symbol: dict[str, str]
+) -> dict[str, LiveQuote]:
+    url = _TENCENT_QUOTE_URL.format(codes=",".join(batch))
+    text: str | None = None
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        try:
+            resp = _direct_session().get(url, timeout=(4.0, 8.0))
+            text = resp.content.decode("gbk", errors="ignore")
+            break
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            if attempt == 0:
+                time.sleep(0.25)
+    if text is None:
+        if last_exc is not None:
+            record_failure("tencent", last_exc)
+            logger.warning(
+                "tencent live quote batch failed (%d codes): %s", len(batch), last_exc
+            )
+        return {}
+
+    chunk_hits: dict[str, LiveQuote] = {}
+    # Each line looks like: v_sz300607="51~name~code~last~..."
+    for match in re.finditer(r"v_([a-z]{2}\d+)=\"([^\"]*)\"", text):
+        t_code = match.group(1)
+        symbol = code_to_symbol.get(t_code)
+        if not symbol:
+            continue
+        fields = match.group(2).split("~")
+        # [1]=name [2]=code [3]=last [4]=prev [5]=open [6]=volume(手)
+        # [33]=high [34]=low
+        if len(fields) < 6:
+            continue
+        last = _positive_float(fields[3])
+        if last is None:
+            continue
+        chunk_hits[symbol] = LiveQuote(
+            last=last,
+            open=_positive_float(fields[5]) if len(fields) > 5 else None,
+            high=_positive_float(fields[33]) if len(fields) > 33 else None,
+            low=_positive_float(fields[34]) if len(fields) > 34 else None,
+            volume=_nonneg_float(fields[6]) if len(fields) > 6 else None,
+            as_of=date.today().isoformat(),
+            source="tencent",
+        )
+    return chunk_hits
+
+
 def _quote_tencent_batch(symbols: list[str]) -> dict[str, LiveQuote]:
     """Batch-fetch A-share quotes from Tencent ``qt.gtimg.cn``."""
     code_to_symbol: dict[str, str] = {}
@@ -418,40 +515,71 @@ def _quote_tencent_batch(symbols: list[str]) -> dict[str, LiveQuote]:
     if not code_to_symbol:
         return hits
 
-    for batch in _chunks(list(code_to_symbol.keys()), _BATCH_SIZE):
-        url = _TENCENT_QUOTE_URL.format(codes=",".join(batch))
-        try:
-            resp = _direct_session().get(url, timeout=10)
-            text = resp.content.decode("gbk", errors="ignore")
-        except Exception as exc:  # noqa: BLE001
-            record_failure("tencent", exc)
-            logger.warning("tencent live quote batch failed (%d codes): %s", len(batch), exc)
-            continue
+    batches = _chunks(list(code_to_symbol.keys()), _BATCH_SIZE)
+    if len(batches) <= 1:
+        hits.update(_fetch_tencent_chunk(batches[0], code_to_symbol))
+        return hits
 
-        # Each line looks like: v_sz300607="51~name~code~last~..."
-        for match in re.finditer(r"v_([a-z]{2}\d+)=\"([^\"]*)\"", text):
-            t_code = match.group(1)
-            symbol = code_to_symbol.get(t_code)
-            if not symbol:
-                continue
-            fields = match.group(2).split("~")
-            # [1]=name [2]=code [3]=last [4]=prev [5]=open [6]=volume(手)
-            # [33]=high [34]=low
-            if len(fields) < 6:
-                continue
-            last = _positive_float(fields[3])
-            if last is None:
-                continue
-            hits[symbol] = LiveQuote(
-                last=last,
-                open=_positive_float(fields[5]) if len(fields) > 5 else None,
-                high=_positive_float(fields[33]) if len(fields) > 33 else None,
-                low=_positive_float(fields[34]) if len(fields) > 34 else None,
-                volume=_nonneg_float(fields[6]) if len(fields) > 6 else None,
-                as_of=date.today().isoformat(),
-                source="tencent",
-            )
+    workers = min(_BATCH_WORKERS, len(batches))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for chunk_hits in pool.map(
+            lambda b: _fetch_tencent_chunk(b, code_to_symbol), batches
+        ):
+            hits.update(chunk_hits)
     return hits
+
+
+def _fetch_sina_chunk(
+    batch: list[str], code_to_symbol: dict[str, str]
+) -> dict[str, LiveQuote]:
+    url = _SINA_QUOTE_URL.format(codes=",".join(batch))
+    text: str | None = None
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        try:
+            # Sina often requires a finance referer; without it the body is empty.
+            resp = _direct_session().get(
+                url,
+                headers={"Referer": "https://finance.sina.com.cn"},
+                timeout=(4.0, 8.0),
+            )
+            text = resp.content.decode("gbk", errors="ignore")
+            break
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            if attempt == 0:
+                time.sleep(0.25)
+    if text is None:
+        if last_exc is not None:
+            record_failure("sina", last_exc)
+            logger.warning(
+                "sina live quote batch failed (%d codes): %s", len(batch), last_exc
+            )
+        return {}
+
+    chunk_hits: dict[str, LiveQuote] = {}
+    # hq_str_sz002262="name,open,prev,last,high,low,..."
+    for match in re.finditer(r"hq_str_([a-z]{2}\d+)=\"([^\"]*)\"", text):
+        s_code = match.group(1)
+        symbol = code_to_symbol.get(s_code)
+        if not symbol:
+            continue
+        fields = match.group(2).split(",")
+        if len(fields) < 6:
+            continue
+        last = _positive_float(fields[3])
+        if last is None:
+            continue
+        chunk_hits[symbol] = LiveQuote(
+            last=last,
+            open=_positive_float(fields[1]),
+            high=_positive_float(fields[4]),
+            low=_positive_float(fields[5]),
+            volume=_nonneg_float(fields[8]) if len(fields) > 8 else None,
+            as_of=date.today().isoformat(),
+            source="sina",
+        )
+    return chunk_hits
 
 
 def _quote_sina_batch(symbols: list[str]) -> dict[str, LiveQuote]:
@@ -466,42 +594,17 @@ def _quote_sina_batch(symbols: list[str]) -> dict[str, LiveQuote]:
     if not code_to_symbol:
         return hits
 
-    for batch in _chunks(list(code_to_symbol.keys()), _BATCH_SIZE):
-        url = _SINA_QUOTE_URL.format(codes=",".join(batch))
-        try:
-            # Sina often requires a finance referer; without it the body is empty.
-            resp = _direct_session().get(
-                url,
-                headers={"Referer": "https://finance.sina.com.cn"},
-                timeout=10,
-            )
-            text = resp.content.decode("gbk", errors="ignore")
-        except Exception as exc:  # noqa: BLE001
-            record_failure("sina", exc)
-            logger.warning("sina live quote batch failed (%d codes): %s", len(batch), exc)
-            continue
+    batches = _chunks(list(code_to_symbol.keys()), _BATCH_SIZE)
+    if len(batches) <= 1:
+        hits.update(_fetch_sina_chunk(batches[0], code_to_symbol))
+        return hits
 
-        # hq_str_sz002262="name,open,prev,last,high,low,..."
-        for match in re.finditer(r"hq_str_([a-z]{2}\d+)=\"([^\"]*)\"", text):
-            s_code = match.group(1)
-            symbol = code_to_symbol.get(s_code)
-            if not symbol:
-                continue
-            fields = match.group(2).split(",")
-            if len(fields) < 6:
-                continue
-            last = _positive_float(fields[3])
-            if last is None:
-                continue
-            hits[symbol] = LiveQuote(
-                last=last,
-                open=_positive_float(fields[1]),
-                high=_positive_float(fields[4]),
-                low=_positive_float(fields[5]),
-                volume=_nonneg_float(fields[8]) if len(fields) > 8 else None,
-                as_of=date.today().isoformat(),
-                source="sina",
-            )
+    workers = min(_BATCH_WORKERS, len(batches))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for chunk_hits in pool.map(
+            lambda b: _fetch_sina_chunk(b, code_to_symbol), batches
+        ):
+            hits.update(chunk_hits)
     return hits
 
 

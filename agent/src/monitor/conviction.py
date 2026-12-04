@@ -487,6 +487,7 @@ def _build_headline(
 def _load_cached_sector_ranks(as_of: str) -> dict[str, tuple[str, int, int]]:
     """Best-effort offline lookup of symbol -> (best_board_name, rank, total_ranked_boards)."""
     try:
+        from src.market_pick.boards import PRICE_TAG_BOARD_NAMES
         from src.market_pick.store import list_snapshot_dates, load_day_snapshot, market_pick_dir
 
         dates = [d for d in list_snapshot_dates() if d <= as_of]
@@ -495,7 +496,11 @@ def _load_cached_sector_ranks(as_of: str) -> dict[str, tuple[str, int, int]]:
         snap = load_day_snapshot(dates[-1])
         if snap is None or not snap.boards:
             return {}
-        ranked = [b for b in snap.boards if b.rank is not None]
+        ranked = [
+            b
+            for b in snap.boards
+            if b.rank is not None and b.name not in PRICE_TAG_BOARD_NAMES
+        ]
         if not ranked:
             return {}
         total = len(ranked)
@@ -506,19 +511,51 @@ def _load_cached_sector_ranks(as_of: str) -> dict[str, tuple[str, int, int]]:
             return {}
 
         import json
+        import re
+
+        date_dir_re = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+        cutoff = snap.as_of or as_of
+        day_dirs = sorted(
+            (
+                child
+                for child in members_root.iterdir()
+                if child.is_dir()
+                and date_dir_re.match(child.name)
+                and child.name <= cutoff
+            ),
+            key=lambda p: p.name,
+            reverse=True,
+        )
+
+        def _read_board_members(bk: str) -> list[str] | None:
+            bk_upper = bk.strip().upper()
+            # Primary layout written by market_pick/boards.py: members/<YYYY-MM-DD>/<BK>.json
+            for day_dir in day_dirs:
+                candidate = day_dir / f"{bk_upper}.json"
+                if candidate.is_file():
+                    try:
+                        payload = json.loads(candidate.read_text(encoding="utf-8"))
+                        syms = payload.get("symbols") if isinstance(payload, dict) else payload
+                        if isinstance(syms, list) and syms:
+                            return syms
+                    except Exception:  # noqa: BLE001
+                        continue
+            # Legacy flat layout fallback: members/<BK>_*.json
+            legacy = sorted(members_root.glob(f"{bk_upper}_*.json"))
+            if legacy:
+                try:
+                    payload = json.loads(legacy[-1].read_text(encoding="utf-8"))
+                    syms = payload.get("symbols") if isinstance(payload, dict) else payload
+                    if isinstance(syms, list) and syms:
+                        return syms
+                except Exception:  # noqa: BLE001
+                    return None
+            return None
 
         out: dict[str, tuple[str, int, int]] = {}
         for board in ranked:
-            # Find most recent cached member list for this board without network calls.
-            files = sorted(members_root.glob(f"{board.bk}_*.json"))
-            if not files:
-                continue
-            try:
-                payload = json.loads(files[-1].read_text(encoding="utf-8"))
-                syms = payload.get("symbols") if isinstance(payload, dict) else payload
-            except Exception:  # noqa: BLE001
-                continue
-            if not isinstance(syms, list):
+            syms = _read_board_members(board.bk)
+            if not syms:
                 continue
             for raw_sym in syms:
                 sym = str(raw_sym or "").strip().upper()

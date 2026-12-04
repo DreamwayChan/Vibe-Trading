@@ -25,7 +25,7 @@ import logging
 import re
 from typing import Any
 
-from backtest.loaders._http import resolve_min_interval, throttled_get_json
+from backtest.loaders._http import reset_session, resolve_min_interval, throttled_get_json
 
 logger = logging.getLogger(__name__)
 
@@ -71,9 +71,29 @@ _JSONP_WRAPPER = re.compile(
 )
 
 
+_EASTMONEY_HEADERS = {
+    "Referer": "https://quote.eastmoney.com/",
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+}
+_EASTMONEY_TIMEOUT: tuple[float, float] = (5.0, 10.0)
+
+
+def _use_direct_connection() -> bool:
+    """Bypass system HTTP(S)_PROXY for domestic Eastmoney unless opted in."""
+    from src.config.accessor import _parse_bool, read_env
+
+    return not _parse_bool(read_env("VIBE_TRADING_EASTMONEY_USE_PROXY"))
+
+
 def _min_interval() -> float:
     """Resolve the per-call minimum Eastmoney request spacing in seconds."""
     return resolve_min_interval(_MIN_INTERVAL_ENV, _DEFAULT_MIN_INTERVAL)
+
+
+def reset_eastmoney_session() -> None:
+    """Drop pooled Eastmoney TCP connections after a reset/timeout."""
+    reset_session(_HOST_KEY)
 
 
 def get_json(url: str, *, params: dict[str, Any]) -> Any:
@@ -97,6 +117,9 @@ def get_json(url: str, *, params: dict[str, Any]) -> Any:
         host_key=_HOST_KEY,
         min_interval=_min_interval(),
         params=params,
+        headers=_EASTMONEY_HEADERS,
+        timeout=_EASTMONEY_TIMEOUT,
+        direct=_use_direct_connection(),
     )
 
 

@@ -150,6 +150,27 @@ describe("CapitalFlow page", () => {
     expect(screen.getByTestId("kpi-index")).toHaveTextContent("4083.87");
   });
 
+  it("shows a partial subscription when only some funds have published", async () => {
+    vi.mocked(api.getEtfOi).mockResolvedValue({
+      ...report,
+      points: [
+        report.points[0],
+        {
+          ...report.points[1],
+          net_flow: 12.5e9,
+          flow_coverage: 0.83,
+          provisional: true,
+        },
+      ],
+      stats: { ...report.stats, net_flow: 12.5e9 },
+    });
+    renderPage();
+
+    expect(await screen.findByTestId("kpi-flow")).toHaveTextContent("+125.0");
+    expect(screen.getByTestId("kpi-flow")).toHaveTextContent("covers 83%");
+    expect(screen.getByText(/Partial disclosure — net subscription covers 83%/)).toBeInTheDocument();
+  });
+
   it("shows the regime, streak and the pending-share warning", async () => {
     vi.mocked(api.getEtfOi).mockResolvedValue(report);
     renderPage();
@@ -190,6 +211,104 @@ describe("CapitalFlow page", () => {
     renderPage();
     expect(await screen.findByText(/Failed to load capital-flow data/)).toBeInTheDocument();
     expect(screen.getByText(/boom/)).toBeInTheDocument();
+  });
+
+  it("renders stale persisted snapshot on first visit and auto-revalidates to fresh data", async () => {
+    vi.mocked(api.getEtfOi)
+      .mockResolvedValueOnce({
+        ...report,
+        as_of: "2026-10-24",
+        cached: false,
+        stale: true,
+      })
+      .mockResolvedValueOnce({
+        ...report,
+        as_of: "2026-10-28",
+        cached: false,
+        stale: false,
+      });
+
+    renderPage();
+
+    expect(await screen.findByText("2026-10-28")).toBeInTheDocument();
+    expect(api.getEtfOi).toHaveBeenCalledWith({ window: 120, mcap_mode: "circ_mv" });
+    expect(api.getEtfOi).toHaveBeenCalledWith({
+      window: 120,
+      mcap_mode: "circ_mv",
+      revalidate: true,
+    });
+  });
+
+  it("forces an upstream refresh immediately when clicking Refresh within 5 minutes", async () => {
+    vi.mocked(api.getEtfOi)
+      .mockResolvedValueOnce({
+        ...report,
+        as_of: "2026-10-27",
+        cached: true,
+        stale: false,
+      })
+      .mockResolvedValueOnce({
+        ...report,
+        as_of: "2026-10-28",
+        cached: false,
+        stale: false,
+      });
+
+    renderPage();
+    expect(await screen.findByText("2026-10-27")).toBeInTheDocument();
+
+    const refreshBtn = screen.getByRole("button", { name: /Refresh/i });
+    await userEvent.click(refreshBtn);
+
+    expect(await screen.findByText("2026-10-28")).toBeInTheDocument();
+    expect(api.getEtfOi).toHaveBeenLastCalledWith({
+      window: 120,
+      mcap_mode: "circ_mv",
+      refresh: true,
+    });
+  });
+
+  it("surfaces an explicit degraded warning when manual Refresh falls back to stale snapshot", async () => {
+    vi.mocked(api.getEtfOi)
+      .mockResolvedValueOnce({
+        ...report,
+        as_of: "2026-11-30",
+        cached: true,
+        stale: false,
+      })
+      .mockResolvedValueOnce({
+        ...report,
+        as_of: "2026-11-30",
+        cached: false,
+        stale: true,
+        warnings: ["上游数据源暂不可用，展示最近一次成功结果：timeout"],
+      });
+
+    renderPage();
+    expect(await screen.findByText("2026-11-30")).toBeInTheDocument();
+
+    const refreshBtn = screen.getByRole("button", { name: /Refresh/i });
+    await userEvent.click(refreshBtn);
+
+    const banner = await screen.findByTestId("capital-source-warning");
+    expect(banner).toHaveTextContent(/Refresh could not reach upstream sources/);
+    expect(banner).toHaveTextContent(/上游数据源暂不可用/);
+  });
+
+  it("displays partial bourse source errors on the main page without hiding them in Methodology", async () => {
+    vi.mocked(api.getEtfOi).mockResolvedValue({
+      ...report,
+      stale: false,
+      warnings: [
+        "上交所份额不可用：2026-12-02 请求失败（ConnectionResetError）",
+        "1 个交易日仍有基金份额未披露；这些日期的净申购只计入已披露基金，未披露基金的规模沿用前值",
+      ],
+    });
+
+    renderPage();
+    const banner = await screen.findByTestId("capital-source-warning");
+    expect(banner).toHaveTextContent(/上交所份额不可用/);
+    expect(banner).not.toHaveTextContent(/仍有基金份额未披露/);
   });
 });
 

@@ -1148,8 +1148,10 @@ vibe-trading serve --port 8899
 | `GET` | `/alpha/{alpha_id}` | Alpha 元数据 + 源代码 |
 | `POST` | `/alpha/bench` | 启动一个 bench job（返回 `job_id`） |
 | `GET` | `/alpha/bench/{job_id}/stream` | SSE 进度流 |
-| `GET` | `/market-pick` | 最近一次市场优选结果（大盘状态、stance、板块排名） |
-| `POST` | `/market-pick/scan` | 运行一次市场优选扫描（`as_of`、`lookback_days`、`source`、`refresh_lists`） |
+| `GET` | `/market-pick` | 最近一次市场优选结果（三周期状态、赚钱效应宽度、立场、板块排名与排名增量） |
+| `POST` | `/market-pick/scan` | 运行一次市场优选扫描（`force`、`refresh_lists`、`as_of`） |
+| `GET` | `/market-pick/status` | 东财熔断冷却、后台预热、缓存覆盖率与断点页数状态 |
+| `GET` | `/market-pick/boards/{bk}/members` | 离线板块成分股下钻（前复权强势/低吸/刀口明细） |
 | `GET` | `/market-pick/history` · `/history/{as_of}` | 快照历史 / 单日快照 |
 | `GET` | `/sector-pick` | 最近一次优选板块结果（目录打分、ThemeLock、持仓） |
 | `PUT` | `/sector-pick` | 保存启用的目录 key |

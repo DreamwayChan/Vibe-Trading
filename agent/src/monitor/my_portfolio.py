@@ -45,6 +45,7 @@ class RealPosition:
     name: str = ""
     buy_date: str = ""
     stop_price: float | None = None
+    strategy_run_id: str = ""
     note: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -80,6 +81,7 @@ class RealPosition:
             name=str(raw.get("name") or "").strip(),
             buy_date=str(raw.get("buy_date") or "").strip()[:10],
             stop_price=stop_val,
+            strategy_run_id=str(raw.get("strategy_run_id") or "").strip(),
             note=str(raw.get("note") or "").strip(),
         )
 

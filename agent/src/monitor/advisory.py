@@ -237,6 +237,12 @@ def _build_rule_advisory(
     if plan_action in ("stop_exit", "signal_exit"):
         verdict: Verdict = "exit_discipline"
         verdict_label = "优先执行离场/止损纪律"
+    elif plan_action == "hold_external" and not vetoed:
+        verdict = "probe_small"
+        verdict_label = "池外持仓 · 按止损与趋势独立风控"
+    elif plan_action == "hold_keep" and not vetoed:
+        verdict = "probe_small"
+        verdict_label = "策略在持 · 守止损保护位续持"
     elif vetoed or stars < 2.8:
         verdict = "wait_skip"
         verdict_label = "建议放弃 · 空仓/观望休息"
@@ -254,6 +260,17 @@ def _build_rule_advisory(
     playbook: list[str] = []
     if plan_action in ("stop_exit", "signal_exit"):
         playbook.append(str(plan.get("broker_tip") or "次日早盘按纪律执行卖出，回收现金。"))
+    elif plan_action in ("hold_external", "hold_keep") and plan.get("stop_price"):
+        stop_px = float(plan["stop_price"])
+        ref_px = float(plan.get("ref_close") or 0.0)
+        playbook.append(str(plan.get("broker_tip") or f"预设跌破 ¥{stop_px:.2f} 自动止损卖出条件单。"))
+        if plan_action == "hold_external":
+            playbook.append(
+                f"【池外核对】该股不在上方当前所选策略池（现参价 ¥{ref_px:.2f}）；可切换至原推荐板块策略核验趋势信号，切勿因跨策略切换误砍仓。"
+            )
+        playbook.append(
+            f"【纪律底线】若 {exec_session} 盘中有效跌破 ¥{stop_px:.2f} 且无法收回，无条件执行止损离场。"
+        )
     elif plan.get("ideal_buy_low") and plan.get("stop_price"):
         low_px = float(plan["ideal_buy_low"])
         high_px = float(plan["ideal_buy_high"])

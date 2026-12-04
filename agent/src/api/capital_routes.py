@@ -30,10 +30,24 @@ from src.capital.universe import universe_meta
 
 logger = logging.getLogger(__name__)
 
-# In-process memo: cold builds touch ~120 exchange endpoints.
+# In-process memo: cold builds touch exchange endpoints.
 _CACHE_TTL_S = 300
 _CACHE: dict[tuple[int, str, str], tuple[float, Any]] = {}
-_BUILD_LOCK = threading.Lock()
+_STATE_LOCK = threading.Lock()
+
+
+class _InFlightBuild:
+    """Single-flight build state shared by concurrent callers for the same key."""
+
+    def __init__(self, force_sources: bool) -> None:
+        self.force_sources = force_sources
+        self.started_at = time.time()
+        self.done = threading.Event()
+        self.report: Any | None = None
+        self.error: BaseException | None = None
+
+
+_INFLIGHT: dict[tuple[int, str, str], _InFlightBuild] = {}
 
 
 class CapitalPointResponse(BaseModel):
@@ -48,6 +62,7 @@ class CapitalPointResponse(BaseModel):
     flow_bp: Optional[float] = None
     fund_count: int = 0
     missing_count: int = 0
+    flow_coverage: Optional[float] = None
     provisional: bool = False
 
 
@@ -114,6 +129,7 @@ class EtfOiResponse(BaseModel):
     provisional: bool = False
     universe_size: int = 0
     cached: bool = False
+    stale: bool = False
 
 
 class FundMetaResponse(BaseModel):
@@ -133,35 +149,130 @@ class UniverseResponse(BaseModel):
     mcap_modes: List[str] = Field(default_factory=lambda: ["circ_mv", "weight_implied"])
 
 
-def _build_report(window: int, mode: str, codes: Optional[str], refresh: bool) -> Any:
-    """Memoised build with a persisted-report fallback."""
-    key = (window, mode, (codes or "").strip())
-    now = time.time()
-    memo = _CACHE.get(key)
-    if memo is not None and not refresh and now - memo[0] < _CACHE_TTL_S:
-        report = memo[1]
-        report.cached = True
-        return report
+def _copy_report(report: Any, *, cached: bool, stale: bool) -> Any:
+    if hasattr(report, "copy_with"):
+        return report.copy_with(cached=cached, stale=stale)
+    report.cached = cached
+    report.stale = stale
+    return report
 
-    # Serialise cold builds: six parallel page loads must not hit the exchange
-    # 700 times at once.
-    with _BUILD_LOCK:
-        memo = _CACHE.get(key)
-        if memo is not None and not refresh and time.time() - memo[0] < _CACHE_TTL_S:
-            memo[1].cached = True
-            return memo[1]
-        try:
+
+def _run_inflight(
+    key: tuple[int, str, str],
+    window: int,
+    mode: str,
+    codes: Optional[str],
+    inflight: _InFlightBuild,
+) -> None:
+    try:
+        if inflight.force_sources:
+            try:
+                report = build_series(window=window, mcap_mode=mode, codes=codes, refresh=True)
+            except TypeError:
+                # Backward compatibility with test doubles that omit ``refresh``.
+                report = build_series(window=window, mcap_mode=mode, codes=codes)
+        else:
             report = build_series(window=window, mcap_mode=mode, codes=codes)
-        except CapitalSourceError as exc:
-            stale = store.load_report()
-            if stale is None:
-                raise
-            logger.warning("capital build failed, serving persisted series: %s", exc)
-            stale.warnings.append(f"上游数据源暂不可用，展示最近一次成功结果：{exc}")
-            return stale
-        _CACHE[key] = (time.time(), report)
-        store.save_report(report)
-        return report
+        clean = _copy_report(report, cached=False, stale=False)
+        store.save_report(clean, codes=codes)
+        with _STATE_LOCK:
+            _CACHE[key] = (time.time(), clean)
+            inflight.report = clean
+    except BaseException as exc:  # noqa: BLE001 - propagated to waiters
+        with _STATE_LOCK:
+            inflight.error = exc
+    finally:
+        with _STATE_LOCK:
+            if _INFLIGHT.get(key) is inflight:
+                del _INFLIGHT[key]
+        inflight.done.set()
+
+
+def _ensure_inflight(
+    key: tuple[int, str, str],
+    window: int,
+    mode: str,
+    codes: Optional[str],
+    *,
+    force_sources: bool,
+) -> _InFlightBuild:
+    with _STATE_LOCK:
+        existing = _INFLIGHT.get(key)
+        if existing is not None:
+            return existing
+        inflight = _InFlightBuild(force_sources=force_sources)
+        _INFLIGHT[key] = inflight
+    worker = threading.Thread(
+        target=_run_inflight,
+        args=(key, window, mode, codes, inflight),
+        name=f"capital-etf-oi-{window}-{mode}",
+        daemon=True,
+    )
+    worker.start()
+    return inflight
+
+
+def _stale_fallback(window: int, mode: str, norm_codes: str, exc: BaseException) -> Any | None:
+    stale = store.load_report(window=window, mcap_mode=mode, codes=norm_codes)
+    if stale is None and not norm_codes:
+        stale = store.load_report()
+    if stale is None:
+        return None
+    out = _copy_report(stale, cached=False, stale=True)
+    msg = f"上游数据源暂不可用，展示最近一次成功结果：{exc}"
+    if msg not in out.warnings:
+        out.warnings.append(msg)
+    return out
+
+
+def _build_report(
+    window: int,
+    mode: str,
+    codes: Optional[str],
+    refresh: bool,
+    revalidate: bool = False,
+) -> Any:
+    """Stale-while-revalidate + single-flight build with persisted fallback."""
+    norm_codes = (codes or "").strip()
+    key = (window, mode, norm_codes)
+    now = time.time()
+
+    with _STATE_LOCK:
+        memo = _CACHE.get(key)
+    if memo is not None and not refresh and now - memo[0] < _CACHE_TTL_S:
+        # When auto-revalidating right after a background prewarm finishes, keep
+        # ``cached=False`` briefly so a brand-new rebuild does not look skipped.
+        is_cached = not (revalidate and (now - memo[0]) < 5.0)
+        return _copy_report(memo[1], cached=is_cached, stale=False)
+
+    # Cold entry (no fresh in-memory memo, not an explicit refresh/revalidate):
+    # serve the persisted snapshot immediately and kick off a background rebuild
+    # so the first page visit renders right away and then auto-updates.
+    if not refresh and not revalidate and not norm_codes:
+        persisted = store.load_report(window=window, mcap_mode=mode, codes=norm_codes)
+        if persisted is not None:
+            _ensure_inflight(key, window, mode, codes, force_sources=False)
+            return _copy_report(persisted, cached=False, stale=True)
+
+    inflight = _ensure_inflight(key, window, mode, codes, force_sources=refresh)
+    inflight.done.wait()
+
+    # If the user explicitly clicked manual refresh while an unforced background
+    # build was already mid-flight, run one forced pass so short-TTL source
+    # caches (index / NAV / recent shares) are guaranteed to be re-checked.
+    if refresh and not inflight.force_sources and inflight.error is None:
+        inflight = _ensure_inflight(key, window, mode, codes, force_sources=True)
+        inflight.done.wait()
+
+    if inflight.error is not None:
+        if isinstance(inflight.error, CapitalSourceError):
+            fallback = _stale_fallback(window, mode, norm_codes, inflight.error)
+            if fallback is not None:
+                logger.warning("capital build failed, serving persisted series: %s", inflight.error)
+                return fallback
+        raise inflight.error
+
+    return _copy_report(inflight.report, cached=False, stale=False)
 
 
 def register_capital_routes(
@@ -187,12 +298,21 @@ def register_capital_routes(
             description="Market-cap denominator: Σ流通市值 or 中证权重反推的自由流通市值",
         ),
         codes: Optional[str] = Query(None, description="Comma separated fund-code override"),
-        refresh: bool = Query(False, description="Ignore the 5-minute memo and rebuild"),
+        refresh: bool = Query(False, description="Ignore the 5-minute memo and refresh upstream caches"),
+        revalidate: bool = Query(
+            False,
+            description="Bypass persisted stale snapshot and await the in-flight/fresh build",
+        ),
     ) -> EtfOiResponse:
         """Headline CSI 300 ETF-OI series plus the daily subscription tape."""
         try:
             report = await asyncio.to_thread(
-                _build_report, clamp_window(window), mcap_mode, codes, bool(refresh)
+                _build_report,
+                clamp_window(window),
+                mcap_mode,
+                codes,
+                bool(refresh),
+                bool(revalidate),
             )
         except CapitalSourceError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc

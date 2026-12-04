@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { AlertTriangle, Info, Loader2, RefreshCw } from "lucide-react";
@@ -103,49 +103,91 @@ export function CapitalFlow() {
   const [report, setReport] = useState<CapitalEtfOiReport | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [refreshFallback, setRefreshFallback] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showMethod, setShowMethod] = useState(false);
+  const reqSeqRef = useRef(0);
 
   const load = useCallback(
     async (force: boolean) => {
-      if (force) setRefreshing(true);
-      else setLoading(true);
+      const seq = ++reqSeqRef.current;
+      if (force) {
+        setRefreshing(true);
+        setLoading(false);
+      } else {
+        setLoading(true);
+      }
+      setRefreshFallback(false);
       setError(null);
       try {
         const data = await api.getEtfOi({ window: windowDays, mcap_mode: mcapMode, refresh: force });
+        if (reqSeqRef.current !== seq) return;
         setReport(data);
+        setRefreshFallback(Boolean(force && data.stale));
       } catch (err) {
+        if (reqSeqRef.current !== seq) return;
         const message = err instanceof ApiError ? err.message : String(err);
         setError(message);
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (reqSeqRef.current === seq) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
     [mcapMode, windowDays],
   );
 
   useEffect(() => {
-    let alive = true;
+    const seq = ++reqSeqRef.current;
     (async () => {
       setLoading(true);
+      setRefreshing(false);
+      setRefreshFallback(false);
       setError(null);
       try {
         const data = await api.getEtfOi({ window: windowDays, mcap_mode: mcapMode });
-        if (alive) setReport(data);
+        if (reqSeqRef.current !== seq) return;
+        setReport(data);
+        setLoading(false);
+
+        // Persisted snapshot returned on cold cache: display immediately, then
+        // await the background rebuild so the first visit auto-updates.
+        if (data.stale) {
+          setRefreshing(true);
+          try {
+            const fresh = await api.getEtfOi({
+              window: windowDays,
+              mcap_mode: mcapMode,
+              revalidate: true,
+            });
+            if (reqSeqRef.current !== seq) return;
+            setReport(fresh);
+            setRefreshFallback(Boolean(fresh.stale));
+          } catch (err) {
+            if (reqSeqRef.current !== seq) return;
+            setError(err instanceof ApiError ? err.message : String(err));
+          } finally {
+            if (reqSeqRef.current === seq) setRefreshing(false);
+          }
+        }
       } catch (err) {
-        if (alive) setError(err instanceof ApiError ? err.message : String(err));
-      } finally {
-        if (alive) setLoading(false);
+        if (reqSeqRef.current !== seq) return;
+        setError(err instanceof ApiError ? err.message : String(err));
+        setLoading(false);
       }
     })();
     return () => {
-      alive = false;
+      reqSeqRef.current += 1;
     };
   }, [mcapMode, windowDays]);
 
   const stats = report?.stats;
   const lastPoint = report?.points.length ? report.points[report.points.length - 1] : undefined;
+  const disclosedPct =
+    lastPoint?.provisional && isNum(lastPoint.flow_coverage) && isNum(lastPoint.net_flow)
+      ? Math.round(lastPoint.flow_coverage * 100)
+      : null;
   const prevPoint = report && report.points.length > 1 ? report.points[report.points.length - 2] : undefined;
   const indexChangePct =
     isNum(lastPoint?.index_close) && isNum(prevPoint?.index_close) && prevPoint?.index_close
@@ -213,7 +255,7 @@ export function CapitalFlow() {
           <button
             type="button"
             onClick={() => load(true)}
-            disabled={loading || refreshing}
+            disabled={refreshing}
             className="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs hover:bg-muted disabled:opacity-50"
           >
             {refreshing ? (
@@ -235,15 +277,59 @@ export function CapitalFlow() {
             {t("capitalFlow.fundCount", { count: report.universe_size })} ·{" "}
             {t("capitalFlow.weightsDate", { date: report.mcap.weights_date || "—" })}
           </span>
-          {report.cached ? <span>{t("capitalFlow.cachedHint")}</span> : null}
+          {report.cached && !report.stale ? <span>{t("capitalFlow.cachedHint")}</span> : null}
+          {report.stale && refreshing ? (
+            <span className="inline-flex items-center gap-1 text-sky-600 dark:text-sky-400">
+              <Loader2 className="h-3 w-3 animate-spin" />
+              {t("capitalFlow.revalidatingHint")}
+            </span>
+          ) : null}
+          {report.stale && !refreshing ? (
+            <span className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-amber-700 dark:text-amber-400">
+              <AlertTriangle className="h-3 w-3" />
+              {t("capitalFlow.staleHint")}
+            </span>
+          ) : null}
           {report.provisional ? (
             <span className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-amber-700 dark:text-amber-400">
               <AlertTriangle className="h-3 w-3" />
-              {t("capitalFlow.pendingHint")}
+              {disclosedPct != null
+                ? t("capitalFlow.pendingHintPartial", { pct: disclosedPct })
+                : t("capitalFlow.pendingHint")}
             </span>
           ) : null}
         </div>
       ) : null}
+
+      {report && !refreshing ? (() => {
+        const sourceAlerts = report.warnings.filter(
+          (w) => !w.includes("仍有基金份额未披露"),
+        );
+        const showBanner =
+          refreshFallback ||
+          sourceAlerts.length > 0 ||
+          (Boolean(report.stale) && report.warnings.length > 0);
+        if (!showBanner) return null;
+        const details =
+          sourceAlerts.length > 0
+            ? sourceAlerts
+            : report.warnings.slice(-1);
+        return (
+          <div
+            data-testid="capital-source-warning"
+            className="space-y-1 rounded-md border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-xs text-amber-800 dark:text-amber-300"
+          >
+            {refreshFallback ? (
+              <div className="font-medium">
+                {t("capitalFlow.refreshDegraded", { date: report.as_of || "—" })}
+              </div>
+            ) : null}
+            {details.map((msg) => (
+              <div key={msg}>{msg}</div>
+            ))}
+          </div>
+        );
+      })() : null}
 
       {error ? (
         <div className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive">
@@ -297,9 +383,14 @@ export function CapitalFlow() {
               value={isNum(stats?.net_flow) ? fmtYi(stats?.net_flow, 1, true) : t("capitalFlow.pendingBadge")}
               unit={isNum(stats?.net_flow) ? t("capitalFlow.unitYi") : undefined}
               hint={
-                isNum(lastPoint?.nav_pnl)
-                  ? `${t("capitalFlow.navPnl")} ${fmtYi(lastPoint?.nav_pnl, 1, true)}`
-                  : undefined
+                [
+                  disclosedPct != null ? t("capitalFlow.coverageHint", { pct: disclosedPct }) : null,
+                  isNum(lastPoint?.nav_pnl)
+                    ? `${t("capitalFlow.navPnl")} ${fmtYi(lastPoint?.nav_pnl, 1, true)}`
+                    : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ") || undefined
               }
               tone={flowTone(stats?.net_flow)}
             />

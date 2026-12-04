@@ -68,9 +68,12 @@ def close_panel(data_map: dict[str, pd.DataFrame]) -> pd.DataFrame:
 
 
 def timing_and_momentum(close: pd.DataFrame) -> dict[str, float | None]:
-    """Equal-weight index vs MA20 and 20-day return on the last bar.
+    """Equal-weight return index vs MA20 and 20-day return on the last bar.
 
-    ``timing_mult`` is 1.0 when EW ≥ MA20, else 0.5 — same as the F0 overlay.
+    Uses daily-rebalanced equal-weight returns across active constituents
+    (instead of raw price mean, which is price-weighted and jumps whenever a
+    high-priced stock is suspended). ``timing_mult`` is 1.0 when EW ≥ MA20,
+    else 0.5 — same as the F0 overlay.
     """
     empty = {
         "timing_mult": None,
@@ -79,9 +82,16 @@ def timing_and_momentum(close: pd.DataFrame) -> dict[str, float | None]:
     }
     if close is None or close.empty:
         return empty
-    ew = close.mean(axis=1, skipna=True).dropna()
-    if ew.empty:
+    clean = close.apply(pd.to_numeric, errors="coerce")
+    clean = clean.where(clean > 0)
+    valid_days = clean.notna().any(axis=1)
+    clean = clean.loc[valid_days]
+    if clean.empty:
         return empty
+    daily_ret = clean.pct_change(fill_method=None)
+    daily_ret = daily_ret.where(np.isfinite(daily_ret))
+    ew_ret = daily_ret.mean(axis=1, skipna=True).fillna(0.0).clip(lower=-0.95)
+    ew = (1.0 + ew_ret).cumprod()
     ma = ew.rolling(window=MA_PERIOD, min_periods=max(5, MA_PERIOD // 2)).mean()
     last_ew = float(ew.iloc[-1])
     last_ma = float(ma.iloc[-1]) if pd.notna(ma.iloc[-1]) else None

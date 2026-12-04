@@ -94,13 +94,34 @@ _SESSIONS: dict[str, requests.Session] = {}
 _SESSIONS_LOCK = threading.Lock()
 
 
-def _session_for(bucket: str) -> requests.Session:
+def _session_for(bucket: str, *, direct: bool = False) -> requests.Session:
+    key = f"{bucket}:direct" if direct else bucket
     with _SESSIONS_LOCK:
-        session = _SESSIONS.get(bucket)
+        session = _SESSIONS.get(key)
         if session is None:
             session = requests.Session()
-            _SESSIONS[bucket] = session
+            if direct:
+                session.trust_env = False
+                session.proxies = {}
+            _SESSIONS[key] = session
         return session
+
+
+def reset_session(bucket: str) -> None:
+    """Close and drop pooled connections for *bucket* after a transport reset.
+
+    Eastmoney's edge frequently drops keep-alive sockets mid-sweep; discarding
+    the session ensures the retry opens a clean TCP/TLS handshake instead of
+    hitting a half-closed connection again.
+    """
+    with _SESSIONS_LOCK:
+        for key in (bucket, f"{bucket}:direct"):
+            session = _SESSIONS.pop(key, None)
+            if session is not None:
+                try:
+                    session.close()
+                except Exception:  # noqa: BLE001 — best-effort cleanup
+                    pass
 
 
 def resolve_min_interval(env_name: str, default: float) -> float:
@@ -124,7 +145,8 @@ def throttled_get(
     min_interval: float,
     params: dict[str, Any] | None = None,
     headers: dict[str, str] | None = None,
-    timeout: float = 15.0,
+    timeout: float | tuple[float, float] = 15.0,
+    direct: bool = False,
 ) -> requests.Response:
     """GET ``url`` after waiting out the per-host minimum interval.
 
@@ -135,7 +157,9 @@ def throttled_get(
         min_interval: Minimum seconds between consecutive calls to ``host_key``.
         params: Optional query parameters.
         headers: Optional headers merged over the default browser UA.
-        timeout: Per-request socket timeout in seconds.
+        timeout: Per-request socket timeout in seconds or ``(connect, read)``.
+        direct: When True, ignore system ``HTTP(S)_PROXY`` env vars (domestic
+            quote endpoints are routinely broken by global VPN/proxy settings).
 
     Returns:
         The :class:`requests.Response`; the caller decides how to parse it.
@@ -148,8 +172,12 @@ def throttled_get(
     if headers:
         merged_headers.update(headers)
     _THROTTLE.wait(host_key, min_interval)
-    session = _session_for(host_key)
-    return session.get(url, params=params, headers=merged_headers, timeout=timeout)
+    session = _session_for(host_key, direct=direct)
+    try:
+        return session.get(url, params=params, headers=merged_headers, timeout=timeout)
+    except requests.RequestException:
+        reset_session(host_key)
+        raise
 
 
 def throttled_get_json(
@@ -159,7 +187,8 @@ def throttled_get_json(
     min_interval: float,
     params: dict[str, Any] | None = None,
     headers: dict[str, str] | None = None,
-    timeout: float = 15.0,
+    timeout: float | tuple[float, float] = 15.0,
+    direct: bool = False,
 ) -> Any:
     """Throttled GET that decodes the response body as JSON.
 
@@ -174,6 +203,7 @@ def throttled_get_json(
         params=params,
         headers=headers,
         timeout=timeout,
+        direct=direct,
     )
     response.raise_for_status()
     return response.json()

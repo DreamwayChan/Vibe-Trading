@@ -123,6 +123,8 @@ def run_monitor_scan(
     from src.process.attach import decision_for_scan, implied_book_stance, market_regime_from_holdings
 
     scan_data_map: dict[str, pd.DataFrame] = snap_meta.pop("_data_map", None) or {}
+    scan_universe: list[str] | None = snap_meta.pop("_universe", None)
+    scan_provisional: dict[str, bool] = snap_meta.pop("_provisional_by_symbol", None) or {}
     breadth_snap = compute_breadth_from_map(scan_data_map, as_of=as_of_iso)
     if not breadth_snap.sufficient_sample:
         lake_breadth = load_breadth_from_lake(as_of_iso)
@@ -169,28 +171,63 @@ def run_monitor_scan(
     # Build personal Top 2-3 conviction funnel + risk-sized next-session trade plan.
     try:
         my_book = load_my_portfolio()
+        plan_data_map = dict(scan_data_map)
+        plan_prov = dict(scan_provisional)
+
+        # Ensure real held positions outside the active strategy's universe also
+        # get local lake OHLCV + same-day live overlay during a scan!
+        extra_held = [
+            p.symbol.strip().upper()
+            for p in my_book.positions
+            if p.symbol and p.symbol.strip().upper() not in plan_data_map
+        ]
+        if extra_held:
+            extra_start = (as_of_date - timedelta(days=150)).isoformat()
+            extra_frames, _, _ = fetch_lake_first(
+                extra_held,
+                start=extra_start,
+                end=as_of_iso,
+                source="auto",
+                interval="1D",
+                network=lambda *_a, **_kw: ({}, {}),
+                label="monitor_portfolio",
+            )
+            if extra_frames:
+                extra_overlaid, extra_prov, _ = _apply_same_day_overlay(
+                    extra_frames, as_of_date=as_of_date
+                )
+                plan_data_map.update(extra_overlaid)
+                plan_prov.update(extra_prov)
+
         cand_syms = sorted(
             {h.symbol.upper() for h in config.holdings if h.symbol}
             | {s.symbol.upper() for s in config.suggestions if s.symbol}
             | {p.symbol.upper() for p in my_book.positions if p.symbol}
         )
-        ev_flags = assess_event_risks(cand_syms, as_of=as_of_iso, data_map=scan_data_map)
+        ev_flags = assess_event_risks(cand_syms, as_of=as_of_iso, data_map=plan_data_map)
         conv_summary = build_conviction_summary(
             config,
             as_of=as_of_iso,
-            data_map=scan_data_map,
+            data_map=plan_data_map,
             breadth=breadth_snap,
             event_flags_by_symbol=ev_flags,
             max_focus=my_book.max_positions,
         )
         exec_session = _next_session_offline(as_of_date)
+        price_sources = {
+            str(sym).strip().upper(): ("live" if is_prov else "close")
+            for sym, is_prov in plan_prov.items()
+        }
         plan_sheet = build_trade_plan(
             config,
             as_of=as_of_iso,
             exec_session=exec_session,
             conviction=conv_summary,
             portfolio=my_book,
-            data_map=scan_data_map,
+            data_map=plan_data_map,
+            universe_symbols=set(scan_universe) if scan_universe is not None else None,
+            price_sources=price_sources,
+            runs_root=root,
         )
         config.conviction = conv_summary.to_dict()
         config.trade_plan = plan_sheet.to_dict()
@@ -423,6 +460,8 @@ def _scan_run_dir(
 
     stamp_suggestions(suggestions, data_map, as_of=as_of_iso)
     snap_meta["_data_map"] = data_map
+    snap_meta["_universe"] = list(universe)
+    snap_meta["_provisional_by_symbol"] = provisional_by_symbol
     return suggestions, holdings, ops, snap_meta
 
 

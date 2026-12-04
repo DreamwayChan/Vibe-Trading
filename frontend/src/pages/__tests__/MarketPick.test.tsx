@@ -10,9 +10,11 @@ vi.mock("@/lib/api", async () => {
     ...actual,
     api: {
       getMarketPick: vi.fn(),
+      getMarketPickStatus: vi.fn(),
       scanMarketPick: vi.fn(),
       listMarketPickHistory: vi.fn(),
       getMarketPickHistoryDay: vi.fn(),
+      getMarketPickBoardMembers: vi.fn(),
       getSectorPick: vi.fn(),
       updateSectorPick: vi.fn(),
     },
@@ -73,12 +75,29 @@ function tableBoardNames(): string[] {
 describe("MarketPick page", () => {
   beforeEach(() => {
     vi.mocked(api.getMarketPick).mockReset();
+    vi.mocked(api.getMarketPickStatus).mockReset();
     vi.mocked(api.scanMarketPick).mockReset();
     vi.mocked(api.listMarketPickHistory).mockReset();
     vi.mocked(api.getMarketPickHistoryDay).mockReset();
+    vi.mocked(api.getMarketPickBoardMembers).mockReset();
     vi.mocked(api.getSectorPick).mockReset();
     vi.mocked(api.updateSectorPick).mockReset();
     vi.mocked(api.listMarketPickHistory).mockResolvedValue([]);
+    vi.mocked(api.getMarketPickStatus).mockResolvedValue({
+      scanning: false,
+      warm_running: false,
+      clist_ready: true,
+      cooldown_remaining_s: 0,
+      trip_count_today: 0,
+      probe_fails_today: 0,
+      max_probes_per_day: 4,
+      board_list_date: null,
+      list_ttl_days: 7,
+      total_boards_cached: 0,
+      boards_with_members: 0,
+      member_coverage_cached: 0,
+      bulk_checkpoint_pages: 0,
+    });
   });
 
   it("shows empty state and does not auto-scan", async () => {
@@ -439,6 +458,133 @@ describe("MarketPick page", () => {
       expect(api.scanMarketPick).toHaveBeenCalled();
       expect(screen.getByRole("button", { name: "2024-01-03" })).toBeInTheDocument();
       expect(screen.getByText("rescanned")).toBeInTheDocument();
+    });
+  });
+
+  it("renders breadth thermometer, QFQ/provisional badges, and supports search & dedup filters", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.getMarketPick).mockResolvedValue({
+      result: {
+        ...snapshot,
+        provisional: true,
+        price_basis: "qfq",
+        delta_baseline_as_of: "2024-01-01",
+        breadth: {
+          as_of: "2024-01-02",
+          sample_size: 4600,
+          sufficient_sample: true,
+          adv_ratio: 0.64,
+          above_ma20_ratio: 0.58,
+          limit_up_count: 72,
+          limit_down_count: 4,
+          prev_limit_up_premium: 0.023,
+          volume_ma20_ratio: 1.15,
+          state: "warm",
+          stance_cap: "full",
+          summary: "赚钱效应偏暖（顺风可出手）",
+        },
+        boards: [
+          ...snapshot.boards,
+          {
+            bk: "BK0475",
+            name: "金属铜Ⅱ",
+            board_type: "industry",
+            classified: 20,
+            universe_size: 20,
+            rs_share: 0.55,
+            knife_share: 0.1,
+            rank: 3,
+            same_stats_as: "BK1615",
+            rank_delta: 4,
+          },
+        ],
+      },
+      cached: true,
+    });
+
+    render(
+      <MemoryRouter>
+        <MarketPick />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("breadth-thermometer")).toBeInTheDocument();
+    });
+    expect(screen.getByText("QFQ")).toBeInTheDocument();
+    expect(screen.getByText("Intraday provisional")).toBeInTheDocument();
+    expect(tableBoardNames()).toEqual(["金属铜", "杂板", "金属铜Ⅱ"]);
+
+    // Deduplicate sub-boards hides 金属铜Ⅱ
+    await user.click(screen.getByRole("button", { name: /Deduplicate sub-boards/i }));
+    expect(tableBoardNames()).toEqual(["金属铜", "杂板"]);
+
+    // Search narrows by board name
+    await user.type(screen.getByRole("searchbox"), "杂板");
+    expect(tableBoardNames()).toEqual(["杂板"]);
+  });
+
+  it("opens constituent drill-down drawer and launches hypothesis research in Agent", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.getMarketPick).mockResolvedValue({ result: snapshot, cached: true });
+    vi.mocked(api.getMarketPickBoardMembers).mockResolvedValue({
+      bk: "BK1615",
+      name: "金属铜",
+      board_type: "industry",
+      as_of: "2024-01-02",
+      market_regime: "chop",
+      price_basis: "qfq",
+      total_members: 2,
+      classified: 2,
+      counts: { rs: 1, dip: 0, knife: 1, other: 0, unclassified: 0 },
+      members: [
+        { symbol: "600362.SH", bucket: "rs", close: 25.5, ret_20d: 0.12, bias_ma20: 0.04, action: "hold" },
+        { symbol: "000630.SZ", bucket: "knife", close: 4.1, ret_20d: -0.09, bias_ma20: -0.07, action: "reduce" },
+      ],
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/market-pick"]}>
+        <Routes>
+          <Route path="/market-pick" element={<MarketPick />} />
+          <Route path="/agent" element={<div>agent-research-page</div>} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getAllByText("金属铜").length).toBeGreaterThan(0);
+    });
+    const inspectBtns = screen.getAllByRole("button", { name: /Members/i });
+    await user.click(inspectBtns[0]);
+    await waitFor(() => {
+      expect(api.getMarketPickBoardMembers).toHaveBeenCalledWith("BK1615", "2024-01-02");
+      expect(screen.getByText("600362.SH")).toBeInTheDocument();
+      expect(screen.getByText("000630.SZ")).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: /Start hypothesis research in Agent/i }));
+    await waitFor(() => {
+      expect(screen.getByText("agent-research-page")).toBeInTheDocument();
+    });
+  });
+
+  it("sync Eastmoney lists button passes refresh_lists=true", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.getMarketPick).mockResolvedValue({ result: snapshot, cached: true });
+    vi.mocked(api.scanMarketPick).mockResolvedValue({ result: snapshot, cached: false });
+
+    render(
+      <MemoryRouter>
+        <MarketPick />
+      </MemoryRouter>,
+    );
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Sync Eastmoney lists/i })).toBeInTheDocument();
+    });
+    await user.click(screen.getByRole("button", { name: /Sync Eastmoney lists/i }));
+    await waitFor(() => {
+      expect(api.scanMarketPick).toHaveBeenCalledWith({ force: true, refresh_lists: true });
     });
   });
 });

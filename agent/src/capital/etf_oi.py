@@ -20,8 +20,10 @@ no forward-looking interpolation is used.
 
 from __future__ import annotations
 
+import inspect
 import logging
 import math
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any, Iterable
 
@@ -81,11 +83,28 @@ def _ffill(rows: list[tuple[str, dict[str, float]]], codes: Iterable[str]) -> di
     return out
 
 
+def _call_source(fn: Any, *args: Any, refresh: bool = False) -> Any:
+    """Invoke a ``sources`` adapter, forwarding ``refresh=True`` when supported."""
+    if refresh:
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            sig = None
+        if sig is not None and (
+            "refresh" in sig.parameters
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        ):
+            return fn(*args, refresh=True)
+    return fn(*args)
+
+
 def build_series(
     window: int = DEFAULT_WINDOW,
     mcap_mode: str = "circ_mv",
     codes: str | None = None,
     allow_stale: bool = True,
+    *,
+    refresh: bool = False,
 ) -> EtfOiReport:
     """Build the ETF-OI report.
 
@@ -96,6 +115,9 @@ def build_series(
         codes: Optional comma separated fund-code override.
         allow_stale: When every network source fails, fall back to the last
             persisted report instead of raising.
+        refresh: When True, bypass short-lived adapter TTLs so newly published
+            intraday/after-hours index closes, NAVs, and share snapshots are
+            fetched immediately.
 
     Raises:
         sources.CapitalSourceError: when the index or the market-cap anchor is
@@ -106,32 +128,60 @@ def build_series(
     funds = universe(codes)
     warnings: list[str] = []
 
-    index_series = sources.index_close_history()
+    index_series = _call_source(sources.index_close_history, refresh=refresh)
     days = sources.trading_days(index_series, window)
     if len(days) < 2:
         raise sources.CapitalSourceError("index history too short to build a series")
 
-    # --- fund NAVs -------------------------------------------------------
-    navs = sources.prefetch_nav([f.code for f in funds])
-    usable = [f for f in funds if navs.get(f.code)]
-    for fund in funds:
-        if not navs.get(fund.code):
-            warnings.append(f"净值缺失：{fund.code} {fund.name}（已从样本剔除）")
-    if not usable:
-        raise sources.CapitalSourceError("no fund NAV available")
+    index_last_day = max(index_series)
+    index_last = index_series[index_last_day]
+    want_sh = any(f.exchange == "SH" for f in funds)
+    want_sz = any(f.exchange == "SZ" for f in funds)
 
-    # --- shares ----------------------------------------------------------
-    sh_funds = [f for f in usable if f.exchange == "SH"]
-    sz_funds = [f for f in usable if f.exchange == "SZ"]
-    sse_map: dict[str, dict[str, float]] = {}
-    if sh_funds:
-        sse_map = sources.prefetch_sse_shares(days)
-    szse_map: dict[str, dict[str, float]] = {}
-    if sz_funds:
-        try:
-            szse_map = sources.szse_etf_shares(days[0], days[-1])
-        except sources.CapitalSourceError as exc:
-            warnings.append(f"深交所份额不可用：{exc}")
+    # Overlap NAV, SSE shares, SZSE shares, and market-cap anchor so cold builds
+    # bound on the slowest single source rather than summing all four stages.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        fut_nav = pool.submit(_call_source, sources.prefetch_nav, [f.code for f in funds], refresh=refresh)
+        fut_sse = (
+            pool.submit(_call_source, sources.prefetch_sse_shares, days, refresh=refresh)
+            if want_sh
+            else None
+        )
+        fut_szse = (
+            pool.submit(_call_source, sources.szse_etf_shares, days[0], days[-1], refresh=refresh)
+            if want_sz
+            else None
+        )
+        fut_mcap = pool.submit(_call_source, sources.csi300_market_cap, index_last, refresh=refresh)
+
+        # --- fund NAVs -------------------------------------------------------
+        navs = fut_nav.result()
+        usable = [f for f in funds if navs.get(f.code)]
+        for fund in funds:
+            if not navs.get(fund.code):
+                warnings.append(f"净值缺失：{fund.code} {fund.name}（已从样本剔除）")
+        if not usable:
+            raise sources.CapitalSourceError("no fund NAV available")
+
+        # --- shares ----------------------------------------------------------
+        sh_funds = [f for f in usable if f.exchange == "SH"]
+        sz_funds = [f for f in usable if f.exchange == "SZ"]
+        sse_map: dict[str, dict[str, float]] = {}
+        if sh_funds and fut_sse is not None:
+            try:
+                sse_map = fut_sse.result()
+            except sources.CapitalSourceError as exc:
+                sse_map = dict(getattr(exc, "partial", None) or {})
+                warnings.append(f"上交所份额不可用：{exc}")
+        szse_map: dict[str, dict[str, float]] = {}
+        if sz_funds and fut_szse is not None:
+            try:
+                szse_map = fut_szse.result()
+            except sources.CapitalSourceError as exc:
+                szse_map = dict(getattr(exc, "partial", None) or {})
+                warnings.append(f"深交所份额不可用：{exc}")
+
+        mcap_raw = fut_mcap.result()
 
     snapshot_rows: list[tuple[str, dict[str, float]]] = []
     for day in days:
@@ -143,9 +193,10 @@ def build_series(
     forward = _ffill(snapshot_rows, [f.code for f in usable])
 
     # --- market-cap anchor ----------------------------------------------
-    index_last_day = max(index_series)
-    index_last = index_series[index_last_day]
-    mcap_raw = sources.csi300_market_cap(index_last)
+    if mcap_raw.get("stale"):
+        warnings.append(
+            f"流通市值暂不可用，分母沿用 {mcap_raw.get('as_of') or '上一份'} 的成分股快照，OI 可能略旧"
+        )
     total_key = "total_weight_implied" if mode == "weight_implied" else "total_circ_mv"
     mcap_total = float(mcap_raw.get(total_key) or 0.0)
     if mcap_total <= 0:
@@ -213,17 +264,28 @@ def build_series(
         net_flow: float | None = None
         nav_pnl: float | None = None
         flow_bp: float | None = None
-        # A flow needs a clean pair of days: no carried-forward shares and a
-        # previous observation for every fund in today's book.
-        if prev is not None and missing == 0 and rows and all(r.code in prev for r in rows):
+        flow_coverage: float | None = None
+        # Carried-forward shares are not a flow. Sum only funds the bourse
+        # actually printed today, against each fund's previous observation.
+        # One late exchange no longer blanks the funds that have already published.
+        disclosed = [
+            row
+            for row in rows
+            if prev is not None and not row.stale and row.code in prev and row.shares is not None and row.nav is not None
+        ]
+        if disclosed and prev is not None:
             net_flow = 0.0
             nav_pnl = 0.0
-            for row in rows:
+            disclosed_aum = 0.0
+            for row in disclosed:
                 before = prev[row.code]
-                net_flow += (row.shares - before["shares"]) * before["nav"]
-                nav_pnl += before["shares"] * (row.nav - before["nav"])
+                net_flow += (row.shares - before["shares"]) * before["nav"]  # type: ignore[operator]
+                nav_pnl += before["shares"] * (row.nav - before["nav"])  # type: ignore[operator]
+                disclosed_aum += row.aum or 0.0
             if index_mcap:
                 flow_bp = net_flow / index_mcap * 10_000.0
+            if aum:
+                flow_coverage = disclosed_aum / aum
 
         provisional = bool(missing)
         if provisional:
@@ -241,6 +303,7 @@ def build_series(
                 flow_bp=flow_bp,
                 fund_count=len(rows),
                 missing_count=missing,
+                flow_coverage=flow_coverage,
                 provisional=provisional,
             )
         )
@@ -253,7 +316,7 @@ def build_series(
 
     if stale_days:
         warnings.append(
-            f"{stale_days} 个交易日存在份额未披露的基金；这些日期的 AUM 沿用前值，且不计算当日净申购"
+            f"{stale_days} 个交易日仍有基金份额未披露；这些日期的净申购只计入已披露基金，未披露基金的规模沿用前值"
         )
     # A day with no fund data at all (the bourse has not opened its file yet)
     # carries no information — drop it so `as_of` and the KPI strip point at the
@@ -270,6 +333,10 @@ def build_series(
     latest_day = points[-1].date if points else ""
     latest_rows = last_rows
     for row in latest_rows:
+        # A carried share count did not trade. Leave the flow blank so the
+        # table shows "待披露" instead of a fake zero subscription.
+        if row.stale:
+            continue
         before = last_prev.get(row.code)
         if not before:
             continue
@@ -460,7 +527,7 @@ def build_methodology(
             "分母按最新的成分股快照标定为“每点市值”，历史日按指数涨跌回推；指数成分调整与除权会带来小幅漂移（约每年 1%–2%）。",
             "“流通市值”取自公开行情接口，含大股东可流通但未减持的股份；中证官方自由流通口径更低，因此 OI 水平可能被小幅低估，可切换“权重反推”口径对照。",
             "样本仅含场内沪深300ETF：联接基金主要持有对应ETF，计入会重复统计，故排除；增强型及300价值/成长/红利等衍生指数产品不在样本内。",
-            "交易所份额为盘后披露：最新一日份额缺失时，AUM 沿用前值且不计算当日净申购（页面标记“待披露”）。",
+            "交易所份额为盘后披露：部分基金未公布时，净申购只加总已披露基金，并标明覆盖的规模比例；全部缺失时不计算当日净申购。",
             "份额拆分/折算会造成单日净申购异常，需结合公告复核。",
             "净申购是“国家队”资金的代理指标而非直接持仓：汇金等机构也可能二级市场买入，且与公募、保险、个人的申赎混同。",
         ],

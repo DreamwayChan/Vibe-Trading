@@ -1195,8 +1195,10 @@ vibe-trading serve --port 8899
 | `GET` | `/alpha/{alpha_id}` | Alpha metadata + source code |
 | `POST` | `/alpha/bench` | Start a bench job (returns `job_id`) |
 | `GET` | `/alpha/bench/{job_id}/stream` | SSE progress stream |
-| `GET` | `/market-pick` | Latest Market Pick scan (regime, stance, ranked boards) |
-| `POST` | `/market-pick/scan` | Run a Market Pick scan (`as_of`, `lookback_days`, `source`, `refresh_lists`) |
+| `GET` | `/market-pick` | Latest Market Pick scan (horizons, breadth, stance, ranked boards & deltas) |
+| `POST` | `/market-pick/scan` | Run a Market Pick scan (`force`, `refresh_lists`, `as_of`) |
+| `GET` | `/market-pick/status` | Eastmoney cooldown, background warm-up, cache coverage & bulk checkpoint status |
+| `GET` | `/market-pick/boards/{bk}/members` | Offline board constituent drill-down (QFQ RS / dip / knife breakdown) |
 | `GET` | `/market-pick/history` · `/history/{as_of}` | Snapshot history / one snapshot |
 | `GET` | `/sector-pick` | Latest Sector Pick result (catalog scores, ThemeLock, holdings) |
 | `PUT` | `/sector-pick` | Persist the enabled catalog keys |

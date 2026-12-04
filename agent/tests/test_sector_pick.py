@@ -143,6 +143,20 @@ def test_timing_below_ma20() -> None:
     assert metrics["ew_ma20_ratio"] is not None and metrics["ew_ma20_ratio"] < 1.0
 
 
+def test_timing_is_equal_weight_and_immune_to_high_price_suspension() -> None:
+    """A ¥1500 stock suspension must not crash the board's equal-weight index."""
+    idx = pd.bdate_range("2024-01-02", periods=30)
+    # Stock A trades at ¥1500 flat and is suspended (NaN) on the final day.
+    high_px = [1500.0] * 29 + [float("nan")]
+    # Stock B trades at ¥10 and rises steadily +1%/day.
+    low_px = [10.0 * (1.01**i) for i in range(30)]
+    close = pd.DataFrame({"600519.SH": high_px, "000001.SZ": low_px}, index=idx)
+    metrics = timing_and_momentum(close)
+    assert metrics["timing_mult"] == 1.0
+    assert metrics["ew_ma20_ratio"] is not None and metrics["ew_ma20_ratio"] > 1.0
+    assert metrics["ret_20d"] is not None and metrics["ret_20d"] > 0.08
+
+
 def test_pick_winner_prefers_boards_above_ma20() -> None:
     above_a = SectorScore(
         key="a", name="A", panel="A", run_id="r_a", variant="f0_prime",

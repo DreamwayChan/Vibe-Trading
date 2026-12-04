@@ -156,6 +156,9 @@ class CapitalPoint:
     flow_bp: float | None = None
     fund_count: int = 0
     missing_count: int = 0
+    # Share of today's AUM included in ``net_flow`` (1.0 when every fund
+    # published). ``None`` when no flow was computed.
+    flow_coverage: float | None = None
     # Shown but not settled yet (bourse shares not fully published).
     provisional: bool = False
 
@@ -172,6 +175,7 @@ class CapitalPoint:
             "flow_bp": self.flow_bp,
             "fund_count": self.fund_count,
             "missing_count": self.missing_count,
+            "flow_coverage": self.flow_coverage,
             "provisional": self.provisional,
         }
 
@@ -189,6 +193,7 @@ class CapitalPoint:
             flow_bp=_f(raw.get("flow_bp")),
             fund_count=int(raw.get("fund_count") or 0),
             missing_count=int(raw.get("missing_count") or 0),
+            flow_coverage=_f(raw.get("flow_coverage")),
             provisional=bool(raw.get("provisional", False)),
         )
 
@@ -340,8 +345,34 @@ class EtfOiReport:
     warnings: list[str] = field(default_factory=list)
     provisional: bool = False
     universe_size: int = 0
-    # True when served from the on-disk series without a network rebuild.
+    # True when served from the 5-minute in-memory memo without rebuilding.
     cached: bool = False
+    # True when served from the persisted on-disk snapshot (either while an
+    # async revalidation is running or because upstream sources failed).
+    stale: bool = False
+
+    def copy_with(
+        self,
+        *,
+        cached: bool | None = None,
+        stale: bool | None = None,
+    ) -> EtfOiReport:
+        """Return a shallow copy with updated cache/staleness flags and isolated warnings."""
+        return EtfOiReport(
+            as_of=self.as_of,
+            built_at=self.built_at,
+            window=self.window,
+            points=list(self.points),
+            funds=list(self.funds),
+            stats=self.stats,
+            mcap=self.mcap,
+            methodology=dict(self.methodology),
+            warnings=list(self.warnings),
+            provisional=self.provisional,
+            universe_size=self.universe_size,
+            cached=self.cached if cached is None else cached,
+            stale=self.stale if stale is None else stale,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -357,6 +388,7 @@ class EtfOiReport:
             "provisional": self.provisional,
             "universe_size": self.universe_size,
             "cached": self.cached,
+            "stale": self.stale,
         }
 
     @classmethod
@@ -385,4 +417,5 @@ class EtfOiReport:
             provisional=bool(raw.get("provisional", False)),
             universe_size=int(raw.get("universe_size") or 0),
             cached=bool(raw.get("cached", False)),
+            stale=bool(raw.get("stale", False)),
         )

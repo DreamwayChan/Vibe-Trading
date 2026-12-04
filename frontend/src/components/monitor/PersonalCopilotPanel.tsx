@@ -8,6 +8,7 @@ import {
   Loader2,
   MessageSquareCode,
   Plus,
+  RefreshCw,
   ShieldAlert,
   Sparkles,
   Trash2,
@@ -26,12 +27,27 @@ import {
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
+export interface StrategyRunOption {
+  run_id: string;
+  label: string;
+}
+
 interface PersonalCopilotPanelProps {
   runId: string;
   conviction?: MonitorConvictionSummary | null;
   tradePlan?: MonitorTradePlanSheet | null;
+  strategyOptions?: StrategyRunOption[];
   onBoardUpdated: (board: MonitorBoard) => void;
   onFillJournalDraft: (draft: AdvisoryJournalDraft) => void;
+}
+
+interface PositionRowDraft {
+  symbol: string;
+  shares: string;
+  cost_price: string;
+  buy_date: string;
+  stop_price: string;
+  strategy_run_id: string;
 }
 
 function breadthChipClass(state: string | undefined): string {
@@ -62,6 +78,9 @@ function planBadgeClass(action: string): string {
   }
   if (action === "hold_keep") {
     return "bg-sky-500/15 text-sky-700 dark:text-sky-400";
+  }
+  if (action === "hold_external") {
+    return "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300";
   }
   return "bg-muted text-muted-foreground";
 }
@@ -99,12 +118,14 @@ export function PersonalCopilotPanel({
   runId,
   conviction,
   tradePlan,
+  strategyOptions = [],
   onBoardUpdated,
   onFillJournalDraft,
 }: PersonalCopilotPanelProps) {
   const [portfolio, setPortfolio] = useState<MyPortfolio | null>(null);
   const [portfolioOpen, setPortfolioOpen] = useState(false);
   const [savingPortfolio, setSavingPortfolio] = useState(false);
+  const [refreshingQuotes, setRefreshingQuotes] = useState(false);
   const [portfolioMsg, setPortfolioMsg] = useState<string | null>(null);
 
   // Editable form state for My Portfolio
@@ -113,7 +134,7 @@ export function PersonalCopilotPanel({
   const [maxPosInput, setMaxPosInput] = useState("3");
   const [maxStopPctInput, setMaxStopPctInput] = useState("10");
   const [riskPctInput, setRiskPctInput] = useState("1.5");
-  const [posRows, setPosRows] = useState<RealPositionItem[]>([]);
+  const [posRows, setPosRows] = useState<PositionRowDraft[]>([]);
 
   // Daily-close routine state
   const [runningRoutine, setRunningRoutine] = useState(false);
@@ -133,7 +154,16 @@ export function PersonalCopilotPanel({
     setMaxPosInput(String(p.max_positions ?? 3));
     setMaxStopPctInput(String(Number(((p.max_stop_loss_pct ?? 0.1) * 100).toFixed(1))));
     setRiskPctInput(String(Number(((p.risk_per_trade_pct ?? 0.015) * 100).toFixed(2))));
-    setPosRows((p.positions || []).map((item) => ({ ...item })));
+    setPosRows(
+      (p.positions || []).map((item) => ({
+        symbol: item.symbol || "",
+        shares: item.shares != null ? String(item.shares) : "",
+        cost_price: item.cost_price != null ? String(item.cost_price) : "",
+        buy_date: item.buy_date || "",
+        stop_price: item.stop_price != null ? String(item.stop_price) : "",
+        strategy_run_id: item.strategy_run_id || "",
+      })),
+    );
   };
 
   useEffect(() => {
@@ -151,10 +181,59 @@ export function PersonalCopilotPanel({
     };
   }, []);
 
+  // Auto-refresh held-position live quotes when switching strategies if any position lacks a live quote.
+  useEffect(() => {
+    if (typeof api.refreshMyPortfolio !== "function") return;
+    const heldLen = portfolio?.positions?.length ?? 0;
+    if (heldLen <= 0) return;
+    const actions = tradePlan?.position_actions || [];
+    const needsLive =
+      actions.length !== heldLen ||
+      actions.some((row) => row.price_source !== "live");
+    if (!needsLive) return;
+
+    let cancelled = false;
+    Promise.resolve(api.refreshMyPortfolio())
+      .then((res) => {
+        if (!cancelled && res?.board) {
+          onBoardUpdated(res.board);
+        }
+      })
+      .catch(() => {
+        // Offline / unit-test environments stay on local lake snapshot
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [runId, portfolio?.positions?.length]);
+
+  const handleRefreshPositionsQuotes = async () => {
+    if (typeof api.refreshMyPortfolio !== "function") return;
+    setRefreshingQuotes(true);
+    setPanelError(null);
+    try {
+      const res = await api.refreshMyPortfolio();
+      if (res?.portfolio) syncFormFromPortfolio(res.portfolio);
+      if (res?.board) onBoardUpdated(res.board);
+    } catch (e) {
+      setPanelError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setRefreshingQuotes(false);
+    }
+  };
+
   const handleAddPositionRow = () => {
     setPosRows((prev) => [
       ...prev,
-      { symbol: "", shares: 100, cost_price: 10, buy_date: "", stop_price: null },
+      {
+        symbol: "",
+        shares: "",
+        cost_price: "",
+        buy_date: "",
+        stop_price: "",
+        strategy_run_id: "",
+      },
     ]);
   };
 
@@ -163,16 +242,17 @@ export function PersonalCopilotPanel({
     setPanelError(null);
     setPortfolioMsg(null);
     try {
-      const cleaned = posRows
+      const cleaned: RealPositionItem[] = posRows
         .map((r) => ({
           symbol: r.symbol.trim().toUpperCase(),
           shares: Math.max(0, Math.floor(Number(r.shares) || 0)),
           cost_price: Number(r.cost_price) || 0,
           buy_date: (r.buy_date || "").trim(),
           stop_price:
-            r.stop_price != null && String(r.stop_price).trim() !== "" && Number(r.stop_price) > 0
+            r.stop_price.trim() !== "" && Number(r.stop_price) > 0
               ? Number(r.stop_price)
               : null,
+          strategy_run_id: (r.strategy_run_id || "").trim(),
         }))
         .filter((r) => r.symbol && r.shares > 0 && r.cost_price > 0);
 
@@ -186,7 +266,15 @@ export function PersonalCopilotPanel({
       });
       syncFormFromPortfolio(res.portfolio);
       onBoardUpdated(res.board);
-      setPortfolioMsg("已保存真实账户设置，次日计划卡股数与槽位已同步更新。");
+      if (cleaned.length > 0 && typeof api.refreshMyPortfolio === "function") {
+        try {
+          const liveRes = await api.refreshMyPortfolio();
+          if (liveRes?.board) onBoardUpdated(liveRes.board);
+        } catch {
+          // Keep offline update if quote endpoint unavailable
+        }
+      }
+      setPortfolioMsg("已保存真实账户设置并同步最新持仓行情与止损计划。");
     } catch (e) {
       setPanelError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -271,6 +359,19 @@ export function PersonalCopilotPanel({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {heldCount > 0 && typeof api.refreshMyPortfolio === "function" && (
+            <button
+              id="btn-refresh-my-portfolio-quotes"
+              type="button"
+              disabled={refreshingQuotes}
+              onClick={() => void handleRefreshPositionsQuotes()}
+              title="无需全池重扫，单独拉取真实持仓最新行情并校准浮盈亏与止损位"
+              className="inline-flex items-center gap-1.5 rounded-md border bg-background px-2.5 py-1.5 text-xs font-medium hover:bg-muted disabled:opacity-50"
+            >
+              <RefreshCw className={cn("h-3.5 w-3.5", refreshingQuotes && "animate-spin")} />
+              {refreshingQuotes ? "刷新中…" : "刷新持仓行情"}
+            </button>
+          )}
           <button
             id="btn-toggle-my-portfolio"
             type="button"
@@ -386,72 +487,127 @@ export function PersonalCopilotPanel({
           </div>
 
           {posRows.length > 0 ? (
-            <div className="flex flex-col gap-2">
+            <div className="flex flex-col gap-1.5">
+              <div className="hidden sm:grid sm:grid-cols-12 gap-2 px-2 text-xs text-muted-foreground">
+                <span className="sm:col-span-2">股票代码</span>
+                <span className="sm:col-span-2">持仓股数 (股)</span>
+                <span className="sm:col-span-2">成本价 (¥)</span>
+                <span className="sm:col-span-2">买入日期 (T+1)</span>
+                <span className="sm:col-span-2">手工止损价 (选填)</span>
+                <span className="sm:col-span-1">归属策略</span>
+                <span className="sm:col-span-1 text-center">操作</span>
+              </div>
               {posRows.map((row, idx) => (
                 <div
                   key={idx}
                   className="grid gap-2 sm:grid-cols-12 items-center rounded border bg-background p-2 text-xs"
                 >
-                  <input
-                    type="text"
-                    placeholder="股票代码 (如 300750)"
-                    value={row.symbol}
-                    onChange={(e) => {
-                      const next = [...posRows];
-                      next[idx] = { ...next[idx], symbol: e.target.value };
-                      setPosRows(next);
-                    }}
-                    className="sm:col-span-3 rounded border bg-background px-2 py-1 font-mono"
-                  />
-                  <input
-                    type="number"
-                    placeholder="持仓股数"
-                    value={row.shares}
-                    onChange={(e) => {
-                      const next = [...posRows];
-                      next[idx] = { ...next[idx], shares: Number(e.target.value) };
-                      setPosRows(next);
-                    }}
-                    className="sm:col-span-2 rounded border bg-background px-2 py-1 font-mono"
-                  />
-                  <input
-                    type="number"
-                    step="0.01"
-                    placeholder="成本价"
-                    value={row.cost_price}
-                    onChange={(e) => {
-                      const next = [...posRows];
-                      next[idx] = { ...next[idx], cost_price: Number(e.target.value) };
-                      setPosRows(next);
-                    }}
-                    className="sm:col-span-2 rounded border bg-background px-2 py-1 font-mono"
-                  />
-                  <input
-                    type="date"
-                    title="买入日期（当日买入受 T+1 锁仓）"
-                    value={row.buy_date || ""}
-                    onChange={(e) => {
-                      const next = [...posRows];
-                      next[idx] = { ...next[idx], buy_date: e.target.value };
-                      setPosRows(next);
-                    }}
-                    className="sm:col-span-2 rounded border bg-background px-2 py-1 font-mono"
-                  />
-                  <input
-                    type="number"
-                    step="0.01"
-                    placeholder="手工止损价(选填)"
-                    value={row.stop_price ?? ""}
-                    onChange={(e) => {
-                      const next = [...posRows];
-                      next[idx] = {
-                        ...next[idx],
-                        stop_price: e.target.value === "" ? null : Number(e.target.value),
-                      };
-                      setPosRows(next);
-                    }}
-                    className="sm:col-span-2 rounded border bg-background px-2 py-1 font-mono"
-                  />
+                  <label className="sm:col-span-2 flex flex-col gap-1">
+                    <span className="text-muted-foreground sm:hidden">股票代码</span>
+                    <input
+                      type="text"
+                      aria-label="股票代码"
+                      placeholder="股票代码 (如 300750)"
+                      value={row.symbol}
+                      onChange={(e) => {
+                        const next = [...posRows];
+                        next[idx] = { ...next[idx], symbol: e.target.value };
+                        setPosRows(next);
+                      }}
+                      className="w-full rounded border bg-background px-2 py-1 font-mono"
+                    />
+                  </label>
+                  <label className="sm:col-span-2 flex flex-col gap-1">
+                    <span className="text-muted-foreground sm:hidden">持仓股数 (股)</span>
+                    <input
+                      type="number"
+                      min={100}
+                      step={100}
+                      aria-label="持仓股数"
+                      placeholder="持仓股数 (如 100)"
+                      value={row.shares}
+                      onChange={(e) => {
+                        const next = [...posRows];
+                        next[idx] = { ...next[idx], shares: e.target.value };
+                        setPosRows(next);
+                      }}
+                      className="w-full rounded border bg-background px-2 py-1 font-mono"
+                    />
+                  </label>
+                  <label className="sm:col-span-2 flex flex-col gap-1">
+                    <span className="text-muted-foreground sm:hidden">成本价 (¥)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      step="0.01"
+                      aria-label="成本价"
+                      placeholder="买入成本价 (¥)"
+                      value={row.cost_price}
+                      onChange={(e) => {
+                        const next = [...posRows];
+                        next[idx] = { ...next[idx], cost_price: e.target.value };
+                        setPosRows(next);
+                      }}
+                      className="w-full rounded border bg-background px-2 py-1 font-mono"
+                    />
+                  </label>
+                  <label className="sm:col-span-2 flex flex-col gap-1">
+                    <span className="text-muted-foreground sm:hidden">买入日期 (T+1)</span>
+                    <input
+                      type="date"
+                      aria-label="买入日期"
+                      title="买入日期（当日买入受 T+1 锁仓限制，选填）"
+                      value={row.buy_date || ""}
+                      onChange={(e) => {
+                        const next = [...posRows];
+                        next[idx] = { ...next[idx], buy_date: e.target.value };
+                        setPosRows(next);
+                      }}
+                      className="w-full rounded border bg-background px-2 py-1 font-mono"
+                    />
+                  </label>
+                  <label className="sm:col-span-2 flex flex-col gap-1">
+                    <span className="text-muted-foreground sm:hidden">手工止损价 (选填)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      step="0.01"
+                      aria-label="手工止损价"
+                      placeholder="留空按风控自动算"
+                      value={row.stop_price}
+                      onChange={(e) => {
+                        const next = [...posRows];
+                        next[idx] = { ...next[idx], stop_price: e.target.value };
+                        setPosRows(next);
+                      }}
+                      className="w-full rounded border bg-background px-2 py-1 font-mono"
+                    />
+                  </label>
+                  <label className="sm:col-span-1 flex flex-col gap-1">
+                    <span className="text-muted-foreground sm:hidden">归属策略 (选填)</span>
+                    <select
+                      aria-label="归属策略"
+                      title="选填：绑定该股来源回测策略，切换上方看板时仍按归属策略跟踪离场信号"
+                      value={row.strategy_run_id || ""}
+                      onChange={(e) => {
+                        const next = [...posRows];
+                        next[idx] = { ...next[idx], strategy_run_id: e.target.value };
+                        setPosRows(next);
+                      }}
+                      className="w-full rounded border bg-background px-1.5 py-1 text-xs truncate"
+                    >
+                      <option value="">自动识别</option>
+                      {row.strategy_run_id &&
+                      !strategyOptions.some((o) => o.run_id === row.strategy_run_id) ? (
+                        <option value={row.strategy_run_id}>{row.strategy_run_id}</option>
+                      ) : null}
+                      {strategyOptions.map((opt) => (
+                        <option key={opt.run_id} value={opt.run_id}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
                   <button
                     type="button"
                     aria-label="删除持仓行"
@@ -622,6 +778,12 @@ function OrderPlanCard({
   onFillDraft,
 }: OrderPlanCardProps) {
   const isEntry = row.action === "buy_focus" || row.action === "slot_full_watch" || row.action === "skip_small_delta";
+  const priceLabel =
+    row.price_source === "live"
+      ? `现价 ${fmtPx(row.ref_close)}${row.prev_close ? ` · 昨收 ${fmtPx(row.prev_close)}` : ""}`
+      : row.price_source === "cost_fallback"
+        ? `无行情(按成本) ${fmtPx(row.ref_close)}`
+        : `收盘 ${fmtPx(row.ref_close)}`;
 
   return (
     <div className="rounded-md border bg-background p-3 flex flex-col gap-2.5">
@@ -631,6 +793,14 @@ function OrderPlanCard({
           <span className={cn("rounded px-2 py-0.5 text-xs", planBadgeClass(row.action))}>
             {row.title}
           </span>
+          {row.in_strategy_universe === false && (
+            <span
+              className="rounded border border-dashed px-1.5 py-0.5 text-[11px] text-muted-foreground"
+              title="该持仓不在上方当前所选回测策略的股票池内，当前策略不会对其发出轮动离场信号"
+            >
+              非当前策略池
+            </span>
+          )}
           {row.stars != null && (
             <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">
               {row.stars.toFixed(1)} ★
@@ -640,8 +810,15 @@ function OrderPlanCard({
             <span className="text-xs text-muted-foreground">{row.board_name}</span>
           )}
         </div>
-        <span className="font-mono text-xs text-muted-foreground">
-          昨收 {fmtPx(row.ref_close)}
+        <span
+          className={cn(
+            "font-mono text-xs",
+            row.price_source === "cost_fallback"
+              ? "text-amber-600 dark:text-amber-400"
+              : "text-muted-foreground",
+          )}
+        >
+          {priceLabel}
         </span>
       </div>
 
@@ -678,22 +855,33 @@ function OrderPlanCard({
       ) : (
         <div className="grid grid-cols-3 gap-2 rounded bg-muted/30 p-2 text-xs">
           <div>
-            <div className="text-muted-foreground">持仓 / 可卖</div>
+            <div className="text-muted-foreground">持仓 / 次日可卖</div>
             <div className="font-mono font-medium">
               {row.held_shares} / {row.sellable_shares} 股
             </div>
+            {row.today_sellable_shares != null &&
+              row.today_sellable_shares < row.sellable_shares && (
+                <div className="text-[11px] text-amber-700 dark:text-amber-400">
+                  今日盘中T+1锁仓 ({row.today_sellable_shares}可卖)
+                </div>
+              )}
           </div>
           <div>
             <div className="text-muted-foreground">成本 / 浮盈亏</div>
             <div
               className={cn(
                 "font-mono font-medium",
-                (row.unrealized_pnl_pct || 0) >= 0
-                  ? "text-emerald-600 dark:text-emerald-400"
-                  : "text-rose-600 dark:text-rose-400",
+                row.price_source === "cost_fallback"
+                  ? "text-amber-600 dark:text-amber-400"
+                  : (row.unrealized_pnl_pct || 0) >= 0
+                    ? "text-emerald-600 dark:text-emerald-400"
+                    : "text-rose-600 dark:text-rose-400",
               )}
             >
-              {fmtPx(row.cost_price)} ({fmtPct(row.unrealized_pnl_pct, true)})
+              {fmtPx(row.cost_price)}{" "}
+              {row.price_source === "cost_fallback"
+                ? "(待刷行情)"
+                : `(${fmtPct(row.unrealized_pnl_pct, true)})`}
             </div>
           </div>
           <div>

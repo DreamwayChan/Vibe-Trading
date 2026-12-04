@@ -225,3 +225,72 @@ def test_force_scan_overwrites_today_history(
     assert rows[0]["recommended_name"] == "金属铜"
     day = client.get(f"/market-pick/history/{today}")
     assert day.json()["reason"] == "afternoon"
+
+
+def test_routes_expose_horizons_breadth_provisional_status_and_members(
+    client: TestClient, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: MarketPickResultResponse must not strip horizons/breadth/provisional."""
+    save_day_snapshot(
+        MarketPickResult(
+            as_of="2024-01-02",
+            scanned_at="2024-01-02T00:00:00+00:00",
+            market_regime="chop",
+            stance="full",
+            reason="ok",
+            provisional=True,
+            price_basis="qfq",
+            delta_baseline_as_of="2024-01-01",
+            horizons={"short": "bull", "medium": "chop", "long": "bull", "close": 4100.0},
+            breadth={"state": "warm", "adv_ratio": 0.62, "summary": "赚钱效应偏暖"},
+            boards=[
+                BoardScore(
+                    bk="BK1615",
+                    name="金属铜",
+                    board_type="industry",
+                    classified=20,
+                    rs_share=0.5,
+                    knife_share=0.1,
+                    rank=1,
+                    rank_delta=3,
+                    rs_delta=0.15,
+                    same_stats_as=None,
+                )
+            ],
+        )
+    )
+    res = client.get("/market-pick")
+    assert res.status_code == 200
+    payload = res.json()["result"]
+    assert payload["horizons"]["medium"] == "chop"
+    assert payload["breadth"]["state"] == "warm"
+    assert payload["provisional"] is True
+    assert payload["price_basis"] == "qfq"
+    assert payload["delta_baseline_as_of"] == "2024-01-01"
+    assert payload["boards"][0]["rank_delta"] == 3
+    assert payload["boards"][0]["rs_delta"] == pytest.approx(0.15)
+
+    status_res = client.get("/market-pick/status")
+    assert status_res.status_code == 200
+    assert status_res.json()["scanning"] is False
+    assert "clist_ready" in status_res.json()
+
+    monkeypatch.setattr(
+        "src.api.market_pick_routes.inspect_board_members",
+        lambda bk, as_of=None: {
+            "bk": bk,
+            "name": "金属铜",
+            "board_type": "industry",
+            "as_of": "2024-01-02",
+            "market_regime": "chop",
+            "price_basis": "qfq",
+            "total_members": 1,
+            "classified": 1,
+            "counts": {"rs": 1, "dip": 0, "knife": 0, "other": 0, "unclassified": 0},
+            "members": [{"symbol": "600362.SH", "bucket": "rs", "close": 25.0}],
+        },
+    )
+    mem_res = client.get("/market-pick/boards/BK1615/members?as_of=2024-01-02")
+    assert mem_res.status_code == 200
+    assert mem_res.json()["members"][0]["symbol"] == "600362.SH"
+

@@ -143,4 +143,99 @@ describe("PersonalCopilotPanel", () => {
     expect(onFillJournalDraft).toHaveBeenCalledTimes(1);
     expect(onFillJournalDraft.mock.calls[0][0].symbol).toBe("300750.SZ");
   });
+
+  it("shows explicit column labels and empty placeholders when adding a real position row", async () => {
+    vi.mocked(api.getMyPortfolio).mockResolvedValue({
+      total_capital: 10000,
+      available_cash: null,
+      effective_cash: 10000,
+      max_positions: 2,
+      max_stop_loss_pct: 0.1,
+      risk_per_trade_pct: 0.015,
+      min_trade_amount: 1000,
+      min_rebalance_delta_pct: 0.03,
+      positions: [],
+    });
+
+    const user = userEvent.setup();
+    render(
+      <PersonalCopilotPanel
+        runId="run_demo"
+        onBoardUpdated={vi.fn()}
+        onFillJournalDraft={vi.fn()}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: /我的真实持仓/ }));
+    await user.click(screen.getByRole("button", { name: /添加实盘持仓/ }));
+
+    expect(screen.getAllByText("股票代码").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("持仓股数 (股)").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("成本价 (¥)").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("买入日期 (T+1)").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("手工止损价 (选填)").length).toBeGreaterThan(0);
+
+    const sharesInput = screen.getByLabelText("持仓股数") as HTMLInputElement;
+    const costInput = screen.getByLabelText("成本价") as HTMLInputElement;
+    expect(sharesInput.value).toBe("");
+    expect(costInput.value).toBe("");
+    expect(sharesInput.placeholder).toBe("持仓股数 (如 100)");
+    expect(costInput.placeholder).toBe("买入成本价 (¥)");
+  });
+
+  it("renders out-of-universe held position with live price, prev close, and T+1 next-day sellable info", async () => {
+    render(
+      <PersonalCopilotPanel
+        runId="run_litho"
+        tradePlan={{
+          as_of: "2026-11-30",
+          exec_session: "2026-12-01",
+          total_capital: 10000,
+          effective_cash: 555,
+          max_positions: 2,
+          held_count: 2,
+          slots_available: 0,
+          max_stop_loss_pct: 0.1,
+          risk_per_trade_pct: 0.015,
+          summary_note: "现有 2 只实盘持仓均不在当前策略股票池内",
+          position_actions: [
+            {
+              symbol: "002049.SZ",
+              action: "hold_external",
+              title: "池外独立持仓 · 守止损续持",
+              ref_close: 49.65,
+              prev_close: 49.3,
+              price_source: "live",
+              in_strategy_universe: false,
+              planned_shares: 0,
+              planned_amount: 4965,
+              capital_weight: 0.4965,
+              stop_price: 45.38,
+              stop_distance_pct: 0.086,
+              held_shares: 100,
+              sellable_shares: 100,
+              today_sellable_shares: 0,
+              cost_price: 49.72,
+              unrealized_pnl_pct: -0.0014,
+              broker_tip: "预设跌破 ¥45.38 自动止损条件单",
+              reason: "不在当前策略股票池（当前策略不覆盖该标的，非轮动离场信号）",
+              warnings: ["今日（2026-11-30）新买仓位盘中 T+1 锁仓；目标交易日（2026-12-01）起解锁可卖"],
+            },
+          ],
+          entry_plans: [],
+        }}
+        onBoardUpdated={vi.fn()}
+        onFillJournalDraft={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(api.getMyPortfolio).toHaveBeenCalled();
+    });
+    expect(screen.getByText("池外独立持仓 · 守止损续持")).toBeInTheDocument();
+    expect(screen.getByText("非当前策略池")).toBeInTheDocument();
+    expect(screen.getByText(/现价 ¥49\.65 · 昨收 ¥49\.30/)).toBeInTheDocument();
+    expect(screen.getByText("100 / 100 股")).toBeInTheDocument();
+    expect(screen.getByText(/今日盘中T\+1锁仓 \(0可卖\)/)).toBeInTheDocument();
+  });
 });

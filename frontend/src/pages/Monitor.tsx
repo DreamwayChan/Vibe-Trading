@@ -1460,6 +1460,10 @@ export function Monitor() {
         runId={runId}
         conviction={board?.conviction ?? null}
         tradePlan={board?.trade_plan ?? null}
+        strategyOptions={runs.map((r) => ({
+          run_id: r.run_id,
+          label: formatRunListOption(r),
+        }))}
         onBoardUpdated={(nextBoard) => applyBoard(nextBoard)}
         onFillJournalDraft={applyCopilotJournalDraft}
       />

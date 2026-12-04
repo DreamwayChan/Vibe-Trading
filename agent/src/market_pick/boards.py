@@ -57,7 +57,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
-from backtest.loaders.eastmoney_client import get_json
+from backtest.loaders.eastmoney_client import get_json, reset_eastmoney_session
 from src.market_pick.store import market_pick_dir
 
 logger = logging.getLogger(__name__)
@@ -139,6 +139,11 @@ _CLIST_GAP_MAX_S = 60.0
 # instead of "refetch daily": a board is only re-pulled when its cache is older
 # than ``_member_ttl_days`` (default 14), filled by a slow background warm-up
 # (~1 call every 8s) rather than inside a scan.
+# Board taxonomy (industry/concept names) barely changes day-to-day. Reusing a
+# cached list inside this TTL avoids touching Eastmoney clist on routine daily
+# refreshes, cutting scan latency and ban exposure dramatically.
+_DEFAULT_LIST_TTL_DAYS = 7
+_LIST_TTL_ENV = "VIBE_TRADING_MARKET_PICK_LIST_TTL_DAYS"
 _DEFAULT_MEMBER_TTL_DAYS = 14
 _MEMBER_TTL_ENV = "VIBE_TRADING_MARKET_PICK_MEMBER_TTL_DAYS"
 _DEFAULT_WARM_PACE_S = 8.0
@@ -147,16 +152,13 @@ _WARM_PACE_ENV = "VIBE_TRADING_MARKET_PICK_WARM_PACE"
 # day a batch of caches expires cannot turn into another 490-call burst.
 _DEFAULT_WARM_EXPIRE_QUOTA = 40
 _WARM_EXPIRE_QUOTA_ENV = "VIBE_TRADING_MARKET_PICK_WARM_DAILY"
-# Cold boards (no cache at all) a single scan may pull inline. Keeps one scan at
-# ~45 calls total (5 board lists + 40 members), well under the ~80-call burst
-# that trips the WAF; the remaining cold boards are fetched by the warm-up.
-_DEFAULT_COLD_CAP = 40
+# Cold boards (no cache at all) a single scan may pull inline. Keep inline cold
+# fill modest so the HTTP scan returns promptly while the background warm-up
+# fills the remaining tail at a WAF-safe pace.
+_DEFAULT_COLD_CAP = 15
 _COLD_CAP_ENV = "VIBE_TRADING_MARKET_PICK_COLD_CAP"
-# Wall-clock budget for inline cold fills inside one scan. With the process-wide
-# clist gap at 8s, a 40-board cold cap would block the scan request for 5+
-# minutes; the budget caps the user-visible wait and leaves the rest to the
-# background warm-up, which fills at the same safe pace.
-_DEFAULT_COLD_SECONDS = 90.0
+# Wall-clock budget for inline cold fills inside one scan (seconds).
+_DEFAULT_COLD_SECONDS = 25.0
 _COLD_SECONDS_ENV = "VIBE_TRADING_MARKET_PICK_COLD_SECONDS"
 
 # --- Bulk membership sweep --------------------------------------------------
@@ -184,8 +186,9 @@ _BULK_MIN_CODES = {"industry": 1500, "concept": 800}
 # the coarse level tags a small fraction of the fine-grained board list and is
 # rejected here instead of silently mis-assigning constituents.
 _BULK_MIN_COVERAGE = 0.4
-# An incomplete sweep is retried at most this often within a day.
-_BULK_RETRY_AFTER_S = 7200.0
+# An incomplete sweep is retried at most this often within a day (unless
+# explicitly forced); page checkpoints mean the retry only fetches remaining pages.
+_BULK_RETRY_AFTER_S = 600.0
 
 # Per-scan counters (reset by :func:`load_board_universe`).
 _clist_calls = 0
@@ -252,6 +255,12 @@ def _seconds_until_midnight() -> float:
         hour=0, minute=0, second=0, microsecond=0
     )
     return max((midnight - now).total_seconds(), 60.0)
+
+
+def _list_ttl_days() -> int:
+    from backtest.loaders.base import positive_env_int
+
+    return positive_env_int(_LIST_TTL_ENV, _DEFAULT_LIST_TTL_DAYS)
 
 
 def _member_ttl_days() -> int:
@@ -486,7 +495,9 @@ def _clist_ready() -> bool:
     return True
 
 
-# Same event/hype boards the research screener drops — not a dual-track tape.
+# Same event/hype and price-outcome tautology boards dropped from the screen —
+# price-tag boards like 百日新高 / 百元股 only mirror recent price moves rather
+# than an investable sector theme.
 _EXCLUDE_NAME_SUBSTR = (
     "ST",
     "退市",
@@ -494,12 +505,41 @@ _EXCLUDE_NAME_SUBSTR = (
     "预盈预增",
     "昨日连板",
     "昨日涨停",
+    "昨日触板",
+    "昨日大涨",
     "高送转",
     "股权转让",
     "举牌",
     "微盘股",
     "破净股",
+    "百日新高",
+    "创历史新高",
+    "近期新高",
+    "百元股",
+    "低价股",
+    "高价股",
 )
+
+# Concept boards that are pure price-outcome labels (kept visible if already in
+# cache or referenced by legacy catalog rows like 趋势股, but never picked as a
+# sector recommendation).
+PRICE_TAG_BOARD_NAMES = frozenset(
+    {
+        "趋势股",
+        "百日新高",
+        "创历史新高",
+        "近期新高",
+        "昨日大涨",
+        "昨日触板",
+        "百元股",
+        "低价股",
+        "高价股",
+    }
+)
+
+
+def _is_excluded_board_name(name: str) -> bool:
+    return any(token in name for token in _EXCLUDE_NAME_SUBSTR)
 
 _FS = {
     "industry": "m:90+t:2",
@@ -536,7 +576,7 @@ def load_board_universe(
     _scan_started_at = time.monotonic()
     boards = _load_board_list(as_of, refresh=refresh_lists)
     try:
-        bulk_fill_members(as_of, boards)
+        bulk_fill_members(as_of, boards, force_retry=refresh_lists)
     except Exception:  # noqa: BLE001 — bulk is an accelerator, never a blocker
         logger.exception("market-pick bulk member fill failed; using per-board fill")
     out: list[BoardUniverse] = []
@@ -566,12 +606,34 @@ def unique_symbols(boards: list[BoardUniverse]) -> list[str]:
     return out
 
 
+def _filter_board_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        row
+        for row in rows
+        if isinstance(row, dict)
+        and row.get("bk")
+        and not _is_excluded_board_name(str(row.get("name") or ""))
+    ]
+
+
 def _load_board_list(as_of: date, *, refresh: bool) -> list[dict[str, Any]]:
     path = _list_path(as_of)
     if path.is_file() and not refresh:
         cached_rows = _read_board_list_file(path)
         if cached_rows:
-            return cached_rows
+            return _filter_board_rows(cached_rows) or cached_rows
+    if not refresh:
+        recent = _latest_cached_board_list_entry(as_of)
+        if recent is not None:
+            cached_day, cached_rows = recent
+            if (as_of - cached_day).days <= _list_ttl_days():
+                logger.info(
+                    "market-pick board list: reusing cached taxonomy from %s "
+                    "(within %dd TTL; pass refresh_lists=true to re-pull)",
+                    cached_day.isoformat(),
+                    _list_ttl_days(),
+                )
+                return _filter_board_rows(cached_rows) or cached_rows
     rows: list[dict[str, Any]] = []
     failure: Exception | None = None
     for board_type in ("industry", "concept"):
@@ -590,7 +652,7 @@ def _load_board_list(as_of: date, *, refresh: bool) -> list[dict[str, Any]]:
                 failure or "empty response",
                 _fallback_source_date,
             )
-            return fallback
+            return _filter_board_rows(fallback) or fallback
         if rows:
             logger.warning(
                 "market-pick board list: no usable cache, continuing with the "
@@ -719,6 +781,7 @@ def _clist_get(params: dict[str, Any]) -> Any:
                 payload = get_json(url, params=params)
             except Exception as exc:  # noqa: BLE001 — retry, then try next host
                 last_error = exc
+                reset_eastmoney_session()
                 _gate_note(False)
                 logger.warning(
                     "market-pick clist %s failed (attempt %d): %s", url, attempt + 1, exc
@@ -779,6 +842,7 @@ def _clist_probe(params: dict[str, Any]) -> Any:
     try:
         payload = get_json(url, params=params)
     except Exception as exc:  # noqa: BLE001 — a failed probe backs off at once
+        reset_eastmoney_session()
         _gate_note(False)
         cooldown = _trip_cooldown(probe_failure=True)
         budget = _max_probes_per_day()
@@ -989,6 +1053,38 @@ def _bulk_state_path() -> Path:
     return market_pick_dir() / "members" / "_bulk_state.json"
 
 
+def _bulk_checkpoint_path(as_of: date) -> Path:
+    return market_pick_dir() / "members" / f"_bulk_pages_{as_of.isoformat()}.json"
+
+
+def _read_bulk_checkpoint(as_of: date | None) -> dict[str, Any]:
+    if as_of is None:
+        return {}
+    try:
+        raw = json.loads(_bulk_checkpoint_path(as_of).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _write_bulk_checkpoint(as_of: date | None, payload: dict[str, Any]) -> None:
+    if as_of is None:
+        return
+    try:
+        _atomic_write(_bulk_checkpoint_path(as_of), payload, durable=False)
+    except OSError as exc:
+        logger.debug("market-pick bulk checkpoint write failed: %s", exc)
+
+
+def _clear_bulk_checkpoint(as_of: date | None) -> None:
+    if as_of is None:
+        return
+    try:
+        _bulk_checkpoint_path(as_of).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def _read_bulk_state() -> dict[str, Any]:
     try:
         raw = json.loads(_bulk_state_path().read_text(encoding="utf-8"))
@@ -1018,48 +1114,104 @@ def _split_tags(value: Any) -> list[str]:
     return out
 
 
-def _bulk_sweep() -> dict[str, dict[str, list[str]]] | None:
+def _bulk_sweep(as_of: date | None = None) -> dict[str, dict[str, list[str]]] | None:
     """One pass over the whole A-share tape → ``{board_type: {name: [codes]}}``.
 
+    Completed pages are checkpointed per day so a mid-sweep network blip only
+    re-fetches the remaining page(s) on retry instead of starting from page 1.
     Returns ``None`` when the sweep did not complete (call cap reached, server
-    truncated the pages, breaker tripped). A partial sweep is thrown away
-    rather than written: a truncated member list would look valid for the whole
-    member TTL and silently mis-rank boards.
+    truncated the pages, breaker tripped): a partial sweep is never written to
+    the member cache.
     """
     merged: dict[str, dict[str, set[str]]] = {"industry": {}, "concept": {}}
     pz = _BULK_PAGE_SIZE
     max_calls = _bulk_max_calls()
+    checkpoint = _read_bulk_checkpoint(as_of)
+    saved_pages: dict[str, Any] = (
+        dict(checkpoint.get("pages"))
+        if isinstance(checkpoint.get("pages"), dict)
+        else {}
+    )
+    total = int(checkpoint.get("total") or 0)
     calls = 0
     fetched = 0
-    total = 0
     pn = 1
-    while calls < max_calls:
-        try:
-            payload = _clist_get(
-                {
-                    "pn": pn,
-                    "pz": pz,
-                    "po": 1,
-                    "np": 1,
-                    "ut": _UT,
-                    "fltt": 2,
-                    "invt": 2,
-                    "fid": "f12",
-                    "fs": _BULK_FS,
-                    "fields": _BULK_FIELDS,
-                },
-            )
-        except ClistUnavailable:
+
+    def _merge_page_bucket(page_data: dict[str, Any]) -> None:
+        for kind in ("industry", "concept"):
+            bucket = page_data.get(kind)
+            if not isinstance(bucket, dict):
+                continue
+            for name, codes in bucket.items():
+                if isinstance(codes, list):
+                    merged[kind].setdefault(str(name), set()).update(
+                        str(c) for c in codes if c
+                    )
+
+    while True:
+        page_key = str(pn)
+        cached_page = saved_pages.get(page_key)
+        if isinstance(cached_page, dict) and int(cached_page.get("rows") or 0) > 0:
+            row_count = int(cached_page["rows"])
+            _merge_page_bucket(cached_page)
+            fetched += row_count
+            if total and fetched >= total:
+                break
+            page_cap = max(1, -(-total // row_count)) if total else max_calls
+            if pn >= page_cap:
+                break
+            pn += 1
+            continue
+
+        if calls >= max_calls:
+            break
+
+        payload: Any = None
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                payload = _clist_get(
+                    {
+                        "pn": pn,
+                        "pz": pz,
+                        "po": 1,
+                        "np": 1,
+                        "ut": _UT,
+                        "fltt": 2,
+                        "invt": 2,
+                        "fid": "f12",
+                        "fs": _BULK_FS,
+                        "fields": _BULK_FIELDS,
+                    },
+                )
+                last_exc = None
+                break
+            except ClistUnavailable:
+                return None
+            except Exception as exc:  # noqa: BLE001 — retry one page blip before abort
+                last_exc = exc
+                reset_eastmoney_session()
+                if attempt == 0 and _clist_ready():
+                    logger.warning(
+                        "market-pick bulk sweep page %d failed (%s); retrying page once",
+                        pn,
+                        exc,
+                    )
+                    if _RETRY_BACKOFF_S > 0:
+                        time.sleep(_RETRY_BACKOFF_S)
+                    continue
+                break
+        if last_exc is not None:
+            logger.warning("market-pick bulk sweep failed on page %d: %s", pn, last_exc)
             return None
-        except Exception as exc:  # noqa: BLE001 — bulk is a bonus, never a blocker
-            logger.warning("market-pick bulk sweep failed: %s", exc)
-            return None
+
         calls += 1
         rows = _diff_rows(payload)
         if not rows:
             break
         fetched += len(rows)
         total = _payload_total(payload) or total
+        page_bucket: dict[str, dict[str, set[str]]] = {"industry": {}, "concept": {}}
         for row in rows:
             if not isinstance(row, dict):
                 continue
@@ -1072,6 +1224,15 @@ def _bulk_sweep() -> dict[str, dict[str, list[str]]] | None:
             ):
                 for name in _split_tags(value):
                     merged[kind].setdefault(name, set()).add(code)
+                    page_bucket[kind].setdefault(name, set()).add(code)
+
+        saved_pages[page_key] = {
+            "rows": len(rows),
+            "industry": {k: sorted(v) for k, v in page_bucket["industry"].items()},
+            "concept": {k: sorted(v) for k, v in page_bucket["concept"].items()},
+        }
+        _write_bulk_checkpoint(as_of, {"total": total, "pages": saved_pages})
+
         if total and fetched >= total:
             break
         # Page size follows what the server actually returned, so a capped
@@ -1084,13 +1245,15 @@ def _bulk_sweep() -> dict[str, dict[str, list[str]]] | None:
 
     if not total or fetched < total:
         logger.info(
-            "market-pick bulk sweep incomplete (%d/%d rows, %d calls); "
+            "market-pick bulk sweep incomplete (%d/%d rows, %d calls, %d page(s) checkpointed); "
             "keeping per-board fill",
             fetched,
             total,
             calls,
+            len(saved_pages),
         )
         return None
+    _clear_bulk_checkpoint(as_of)
     return {
         kind: {name: sorted(codes) for name, codes in bucket.items() if codes}
         for kind, bucket in merged.items()
@@ -1153,7 +1316,12 @@ def _bulk_cross_check(
     return agreeing * 2 >= len(ratios), verdict
 
 
-def bulk_fill_members(as_of: date, boards: list[dict[str, Any]]) -> int:
+def bulk_fill_members(
+    as_of: date,
+    boards: list[dict[str, Any]],
+    *,
+    force_retry: bool = False,
+) -> int:
     """Fill every missing member cache from one all-market sweep.
 
     Only missing boards are written; an existing (per-board or earlier bulk)
@@ -1168,9 +1336,10 @@ def bulk_fill_members(as_of: date, boards: list[dict[str, Any]]) -> int:
         if state.get("status") in {"ok", "rejected"}:
             return 0
         # A sweep that came back truncated would come back truncated again;
-        # retrying it on every scan would burn the whole call budget.
+        # retrying it on every scan would burn the whole call budget unless
+        # explicitly forced (and page checkpoints avoid redoing finished pages).
         age = time.time() - _as_float(state.get("at"))
-        if state.get("status") == "aborted" and age < _BULK_RETRY_AFTER_S:
+        if not force_retry and state.get("status") == "aborted" and age < _BULK_RETRY_AFTER_S:
             return 0
     missing = [
         meta for meta in boards if _member_cache_entry(as_of, str(meta.get("bk") or "")) is None
@@ -1178,7 +1347,7 @@ def bulk_fill_members(as_of: date, boards: list[dict[str, Any]]) -> int:
     if len(missing) < _bulk_min_missing():
         return 0
 
-    swept = _bulk_sweep()
+    swept = _bulk_sweep(as_of)
     if swept is None:
         _write_bulk_state({"date": as_of.isoformat(), "status": "aborted", "at": time.time()})
         return 0
@@ -1271,10 +1440,8 @@ def _usable_cache_dates(directory: Path, as_of: date) -> list[date]:
     return dates
 
 
-def _latest_cached_board_list(as_of: date) -> list[dict[str, Any]] | None:
-    """Most recent prior-day board list within the staleness window, if any."""
-    global _fallback_source_date
-    _fallback_source_date = None
+def _latest_cached_board_list_entry(as_of: date) -> tuple[date, list[dict[str, Any]]] | None:
+    """Most recent cached board list at or before ``as_of`` within the staleness window."""
     directory = market_pick_dir() / "boards"
     for cached in _usable_cache_dates(directory, as_of):
         path = directory / f"{cached.isoformat()}.json"
@@ -1286,9 +1453,66 @@ def _latest_cached_board_list(as_of: date) -> list[dict[str, Any]] | None:
         if isinstance(raw, list) and raw:
             rows = [row for row in raw if isinstance(row, dict) and row.get("bk")]
             if rows:
-                _fallback_source_date = cached.isoformat()
-                return rows
+                return cached, rows
     return None
+
+
+def _latest_cached_board_list(as_of: date) -> list[dict[str, Any]] | None:
+    """Most recent prior-day board list within the staleness window, if any."""
+    global _fallback_source_date
+    _fallback_source_date = None
+    entry = _latest_cached_board_list_entry(as_of)
+    if entry is None:
+        return None
+    cached, rows = entry
+    _fallback_source_date = cached.isoformat()
+    return rows
+
+
+def load_cached_members(as_of: date, bk: str) -> list[str]:
+    """Return cached constituent symbols for ``bk`` at or before ``as_of`` (no network)."""
+    entry = _member_cache_entry(as_of, bk)
+    return list(entry[1]) if entry is not None else []
+
+
+def clist_status(as_of: date | None = None) -> dict[str, Any]:
+    """Cache-only diagnostic summary of Eastmoney clist breaker & taxonomy cache."""
+    if not _trip_state_loaded:
+        _load_trip_state()
+    _roll_day()
+    target = as_of or date.today()
+    now_mono = time.monotonic()
+    remaining_s = (
+        max(0.0, _tripped_until - now_mono)
+        if _tripped_until is not None and now_mono < _tripped_until
+        else 0.0
+    )
+    list_entry = _latest_cached_board_list_entry(target)
+    list_date = list_entry[0].isoformat() if list_entry is not None else None
+    boards = list_entry[1] if list_entry is not None else []
+    total_boards = len(boards)
+    cached_members = 0
+    if boards:
+        missing, _expired = _member_refresh_work(target, boards)
+        cached_members = max(0, total_boards - len(missing))
+    coverage = round(cached_members / total_boards, 4) if total_boards else 0.0
+    checkpoint = _read_bulk_checkpoint(target)
+    checkpoint_pages = (
+        len(checkpoint.get("pages")) if isinstance(checkpoint.get("pages"), dict) else 0
+    )
+    return {
+        "clist_ready": remaining_s <= 0.0 and _probe_fails < _max_probes_per_day(),
+        "cooldown_remaining_s": round(remaining_s, 1),
+        "trip_count_today": _trip_count,
+        "probe_fails_today": _probe_fails,
+        "max_probes_per_day": _max_probes_per_day(),
+        "board_list_date": list_date,
+        "list_ttl_days": _list_ttl_days(),
+        "total_boards_cached": total_boards,
+        "boards_with_members": cached_members,
+        "member_coverage_cached": coverage,
+        "bulk_checkpoint_pages": checkpoint_pages,
+    }
 
 
 def _read_member_file(path: Path) -> list[str] | None:

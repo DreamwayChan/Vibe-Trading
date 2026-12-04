@@ -6,14 +6,18 @@ import asyncio
 import logging
 import threading
 from datetime import date
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from src.market_pick.boards import warm_member_cache, warm_work_pending
+from src.market_pick.boards import clist_status, warm_member_cache, warm_work_pending
 from src.market_pick.models import MarketPickResult
-from src.market_pick.scan import MarketPickError, run_market_pick_scan
+from src.market_pick.scan import (
+    MarketPickError,
+    inspect_board_members,
+    run_market_pick_scan,
+)
 from src.market_pick.store import (
     AlreadyScannedToday,
     list_snapshot_summaries,
@@ -82,6 +86,9 @@ class BoardScoreResponse(BaseModel):
     skip_reason: Optional[str] = None
     catalog_key: Optional[str] = None
     catalog_name: Optional[str] = None
+    same_stats_as: Optional[str] = None
+    rank_delta: Optional[int] = None
+    rs_delta: Optional[float] = None
 
 
 class MarketPickResultResponse(BaseModel):
@@ -100,6 +107,11 @@ class MarketPickResultResponse(BaseModel):
     degraded_reason: Optional[str] = None
     # "lake" / "lake+network" / "network" — provenance badge for the screen.
     bars_source: Optional[str] = None
+    provisional: bool = False
+    price_basis: Optional[str] = None
+    delta_baseline_as_of: Optional[str] = None
+    horizons: Optional[Dict[str, Any]] = None
+    breadth: Optional[Dict[str, Any]] = None
     boards: List[BoardScoreResponse] = Field(default_factory=list)
 
 
@@ -110,6 +122,49 @@ class MarketPickResponse(BaseModel):
 
 class ScanMarketPickRequest(BaseModel):
     force: bool = False
+    refresh_lists: bool = False
+    as_of: Optional[str] = None
+
+
+class MarketPickStatusResponse(BaseModel):
+    scanning: bool = False
+    warm_running: bool = False
+    clist_ready: bool = True
+    cooldown_remaining_s: float = 0.0
+    trip_count_today: int = 0
+    probe_fails_today: int = 0
+    max_probes_per_day: int = 4
+    board_list_date: Optional[str] = None
+    list_ttl_days: int = 7
+    total_boards_cached: int = 0
+    boards_with_members: int = 0
+    member_coverage_cached: float = 0.0
+    bulk_checkpoint_pages: int = 0
+
+
+class BoardMemberRowResponse(BaseModel):
+    symbol: str
+    bucket: str
+    stock_regime: Optional[str] = None
+    swing: Optional[str] = None
+    action: Optional[str] = None
+    close: Optional[float] = None
+    ret_20d: Optional[float] = None
+    mom120: Optional[float] = None
+    bias_ma20: Optional[float] = None
+
+
+class BoardMembersResponse(BaseModel):
+    bk: str
+    name: str
+    board_type: str = "industry"
+    as_of: str
+    market_regime: Optional[str] = None
+    price_basis: Optional[str] = None
+    total_members: int = 0
+    classified: int = 0
+    counts: Dict[str, int] = Field(default_factory=dict)
+    members: List[BoardMemberRowResponse] = Field(default_factory=list)
 
 
 class HistorySummaryResponse(BaseModel):
@@ -164,11 +219,18 @@ def register_market_pick_routes(
     async def post_market_pick_scan(
         body: ScanMarketPickRequest = ScanMarketPickRequest(),
     ) -> MarketPickResponse:
-        as_of = date.today().isoformat()
-        # Single-flight: a scan takes minutes and pulls hundreds of Eastmoney
-        # requests. Impatient re-clicks used to queue extra full scans, which is
-        # exactly what gets the client IP banned, so a second request is refused
-        # instead of stacked.
+        if body.as_of:
+            try:
+                target_date = date.fromisoformat(body.as_of.strip()[:10])
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400, detail=f"invalid as_of date: {body.as_of!r}"
+                ) from exc
+        else:
+            target_date = date.today()
+        as_of = target_date.isoformat()
+        # Single-flight: a scan takes seconds to minutes and pulls Eastmoney/Tushare
+        # data. Impatient re-clicks must not stack a second concurrent scan.
         if not _SCAN_LOCK.acquire(blocking=False):
             raise HTTPException(
                 status_code=409,
@@ -183,9 +245,17 @@ def register_market_pick_routes(
                     detail="today's snapshot already exists; pass force=true to rebuild",
                 ) from exc
             try:
-                # Off the event loop: the scan blocks for minutes on throttled
-                # HTTP and must not freeze every other route meanwhile.
-                result = await asyncio.to_thread(run_market_pick_scan)
+                # Off the event loop: the scan blocks on I/O and must not freeze
+                # other routes meanwhile. Keep zero-arg call when default params
+                # are used so existing route tests mocking ``lambda: fake`` pass.
+                if body.as_of or body.refresh_lists:
+                    result = await asyncio.to_thread(
+                        run_market_pick_scan,
+                        as_of=target_date,
+                        refresh_lists=body.refresh_lists,
+                    )
+                else:
+                    result = await asyncio.to_thread(run_market_pick_scan)
             except MarketPickError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             except Exception as exc:  # noqa: BLE001
@@ -200,6 +270,44 @@ def register_market_pick_routes(
         # in the background instead of inside the next scan.
         _start_warm_up()
         return MarketPickResponse(result=_result_response(result), cached=False)
+
+    @app.get(
+        "/market-pick/status",
+        response_model=MarketPickStatusResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    async def get_market_pick_status() -> MarketPickStatusResponse:
+        """Cache-only diagnostics: scan/warm-up state, clist cooldown, member coverage."""
+        diag = clist_status()
+        return MarketPickStatusResponse(
+            scanning=_SCAN_LOCK.locked(),
+            warm_running=_WARM_RUNNING,
+            **diag,
+        )
+
+    @app.get(
+        "/market-pick/boards/{bk}/members",
+        response_model=BoardMembersResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    async def get_market_pick_board_members(
+        bk: str,
+        as_of: Optional[str] = Query(None),
+    ) -> BoardMembersResponse:
+        """Offline constituent drill-down (RS / dip / knife breakdown) for one board."""
+        target: date | None = None
+        if as_of:
+            try:
+                target = date.fromisoformat(as_of.strip()[:10])
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400, detail=f"invalid as_of date: {as_of!r}"
+                ) from exc
+        try:
+            payload = await asyncio.to_thread(inspect_board_members, bk, as_of=target)
+        except MarketPickError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return BoardMembersResponse.model_validate(payload)
 
     @app.get(
         "/market-pick/history",
