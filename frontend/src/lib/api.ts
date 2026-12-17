@@ -304,9 +304,20 @@ export const api = {
       body: JSON.stringify(body),
     }),
   runMonitorDailyClose: (
-    body: { as_of?: string; with_market_pick?: boolean; settle_paper_book?: boolean } = {},
+    body: {
+      as_of?: string;
+      run_id?: string;
+      refresh_report?: boolean;
+      preserve_active?: boolean;
+      with_market_pick?: boolean;
+      settle_paper_book?: boolean;
+    } = {},
   ) =>
-    request<{ routine: DailyCloseRoutineResult; board: MonitorBoard }>(`/monitor/daily-close`, {
+    request<{
+      routine: DailyCloseRoutineResult;
+      board: MonitorBoard;
+      scanned_board?: MonitorBoard;
+    }>(`/monitor/daily-close`, {
       method: "POST",
       body: JSON.stringify(body),
     }),
@@ -1259,7 +1270,19 @@ export interface MonitorAdvisoryReport {
 
 export interface DailyCloseRoutineResult {
   as_of: string;
+  run_id?: string | null;
   steps: Array<Record<string, unknown>>;
+  tradable?: boolean;
+  holdings_count?: number;
+  ops?: MonitorDayOps;
+  conviction?: MonitorConvictionSummary | null;
+  trade_plan?: MonitorTradePlanSheet | null;
+  paper_book?: {
+    as_of: string;
+    nav?: number | null;
+    fill_count?: number;
+    downgraded?: boolean;
+  } | null;
   digest_markdown: string;
 }
 

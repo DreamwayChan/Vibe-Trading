@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronUp,
   ClipboardCheck,
+  ListChecks,
   Loader2,
   MessageSquareCode,
   Plus,
@@ -37,6 +38,9 @@ interface PersonalCopilotPanelProps {
   conviction?: MonitorConvictionSummary | null;
   tradePlan?: MonitorTradePlanSheet | null;
   strategyOptions?: StrategyRunOption[];
+  batchRunning?: boolean;
+  batchProgressLabel?: string;
+  onRunBatchDailyClose?: () => void;
   onBoardUpdated: (board: MonitorBoard) => void;
   onFillJournalDraft: (draft: AdvisoryJournalDraft) => void;
 }
@@ -119,6 +123,9 @@ export function PersonalCopilotPanel({
   conviction,
   tradePlan,
   strategyOptions = [],
+  batchRunning = false,
+  batchProgressLabel,
+  onRunBatchDailyClose,
   onBoardUpdated,
   onFillJournalDraft,
 }: PersonalCopilotPanelProps) {
@@ -389,9 +396,9 @@ export function PersonalCopilotPanel({
           <button
             id="btn-daily-close-routine"
             type="button"
-            disabled={runningRoutine || !runId.trim()}
+            disabled={runningRoutine || batchRunning || !runId.trim()}
             onClick={() => void handleRunDailyClose()}
-            title="顺序执行：监控扫描 + 五维共振聚焦 + 次日计划单生成 + 纸面账本结算"
+            title="顺序执行当前策略：监控扫描 + 五维共振聚焦 + 次日计划单生成 + 纸面账本结算"
             className="inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
           >
             {runningRoutine ? (
@@ -401,6 +408,25 @@ export function PersonalCopilotPanel({
             )}
             {runningRoutine ? "复盘结算中…" : "16:30 盘后一键复盘"}
           </button>
+          {onRunBatchDailyClose && strategyOptions.length > 0 && (
+            <button
+              id="btn-copilot-batch-daily-close"
+              type="button"
+              disabled={runningRoutine || batchRunning}
+              onClick={onRunBatchDailyClose}
+              title="按列表顺序自动逐个扫描全部可用回测策略并执行盘后复盘与纸面结算"
+              className="inline-flex items-center gap-1.5 rounded-md border border-primary/40 bg-primary/10 px-3 py-1.5 text-xs font-medium text-primary hover:bg-primary/15 disabled:opacity-50"
+            >
+              {batchRunning ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <ListChecks className="h-3.5 w-3.5" />
+              )}
+              {batchRunning
+                ? batchProgressLabel || "逐个复盘中…"
+                : `逐个复盘全部 (${strategyOptions.length})`}
+            </button>
+          )}
         </div>
       </div>
 

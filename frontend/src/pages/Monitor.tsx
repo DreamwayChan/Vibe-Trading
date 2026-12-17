@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
-import { BookOpen, ChevronDown, ChevronUp, Crosshair, Eye, ExternalLink, GitCompare, Loader2, Pencil, Play, RotateCcw, Save, Trash2, Wrench, X } from "lucide-react";
+import { BookOpen, ChevronDown, ChevronUp, Crosshair, Eye, ExternalLink, GitCompare, ListChecks, Loader2, Pencil, Play, RotateCcw, Save, Square, Trash2, Wrench, X } from "lucide-react";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
+import { BatchReviewPanel, type BatchReviewItem } from "@/components/monitor/BatchReviewPanel";
 import { ForecastPanel } from "@/components/monitor/ForecastPanel";
 import { LoopStatus } from "@/components/monitor/LoopStatus";
 import { PersonalCopilotPanel } from "@/components/monitor/PersonalCopilotPanel";
@@ -696,6 +697,10 @@ export function Monitor() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [scanning, setScanning] = useState(false);
+  const [batchScanning, setBatchScanning] = useState(false);
+  const [batchItems, setBatchItems] = useState<BatchReviewItem[]>([]);
+  const [batchPanelOpen, setBatchPanelOpen] = useState(false);
+  const batchCancelRef = useRef(false);
   const [resetting, setResetting] = useState(false);
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
   // Opt-in: re-bench the bound run so RunDetail K-lines / markers update.
@@ -1012,6 +1017,222 @@ export function Monitor() {
       setScanning(false);
     }
   };
+
+  const buildBatchItemFromResult = (
+    base: { run_id: string; title: string },
+    scannedBoard: MonitorBoard,
+    routine?: {
+      as_of?: string;
+      conviction?: MonitorBoard["conviction"];
+      trade_plan?: MonitorBoard["trade_plan"];
+      paper_book?: { nav?: number | null; fill_count?: number } | null;
+      digest_markdown?: string | null;
+    } | null,
+  ): BatchReviewItem => {
+    const conv = routine?.conviction ?? scannedBoard.conviction ?? null;
+    const plan = routine?.trade_plan ?? scannedBoard.trade_plan ?? null;
+    const buyFocusSymbols = (plan?.entry_plans || [])
+      .filter((p) => p.action === "buy_focus")
+      .map((p) => p.symbol);
+    const exitPositionSymbols = (plan?.position_actions || [])
+      .filter(
+        (p) =>
+          (p.action === "stop_exit" || p.action === "signal_exit") &&
+          (p.matched_strategy_run_id === base.run_id || p.in_strategy_universe !== false),
+      )
+      .map((p) => p.symbol);
+
+    return {
+      run_id: base.run_id,
+      title: base.title,
+      status: "done",
+      asOf: routine?.as_of || scannedBoard.holdings?.[0]?.data_as_of || undefined,
+      tradable: scannedBoard.tradable,
+      holdingsCount: (scannedBoard.holdings || []).length,
+      entered: scannedBoard.ops?.entered || [],
+      exited: scannedBoard.ops?.exited || [],
+      heldCount: (scannedBoard.ops?.held || []).length,
+      focusSymbols: conv?.focus_symbols || [],
+      buyFocusSymbols,
+      exitPositionSymbols,
+      paperNav: routine?.paper_book?.nav ?? null,
+      paperFills: routine?.paper_book?.fill_count ?? 0,
+      digestMarkdown: routine?.digest_markdown ?? null,
+    };
+  };
+
+  /** Automatically scan and run post-close review across target strategy runs one by one. */
+  const executeBatchScanReview = async (targets: RunListItem[], keepExistingItems = false) => {
+    if (batchScanning || scanning || saving || resetting || deleting || targets.length === 0) {
+      return;
+    }
+    const initialActiveRunId = runId.trim();
+    const targetIds = new Set(targets.map((r) => r.run_id));
+    batchCancelRef.current = false;
+    setBatchScanning(true);
+    setBatchPanelOpen(true);
+    setError(null);
+
+    if (keepExistingItems) {
+      setBatchItems((prev) =>
+        prev.map((it) =>
+          targetIds.has(it.run_id) ? { ...it, status: "pending", error: undefined } : it,
+        ),
+      );
+    } else {
+      setBatchItems(
+        targets.map((r) => ({
+          run_id: r.run_id,
+          title: (r.title || r.prompt || r.run_id).replace(/\n/g, " ").trim(),
+          status: "pending",
+        })),
+      );
+    }
+
+    if (initialActiveRunId) {
+      try {
+        const saved = await api.updateMonitor({
+          symbols: parseSymbols(),
+          strategy: { type: "run_dir", run_id: initialActiveRunId },
+          schedule: scheduleEnabled ? schedule.trim() || DEFAULT_SCHEDULE : "",
+        });
+        applyBoard(saved);
+      } catch {
+        // Proceed with batch even if current pointer cannot be updated first.
+      }
+    }
+
+    let latestActiveBoard: MonitorBoard | null = null;
+    let stoppedEarly = false;
+
+    try {
+      for (let idx = 0; idx < targets.length; idx += 1) {
+        const r = targets[idx];
+        const displayTitle = (r.title || r.prompt || r.run_id).replace(/\n/g, " ").trim();
+
+        if (batchCancelRef.current) {
+          stoppedEarly = true;
+          setBatchItems((prev) =>
+            prev.map((it) =>
+              it.status === "pending" && targetIds.has(it.run_id)
+                ? { ...it, status: "cancelled" }
+                : it,
+            ),
+          );
+          break;
+        }
+
+        setBatchItems((prev) =>
+          prev.map((it) =>
+            it.run_id === r.run_id ? { ...it, status: "running", error: undefined } : it,
+          ),
+        );
+
+        try {
+          if (typeof api.runMonitorDailyClose === "function") {
+            const preserveActive = Boolean(initialActiveRunId) || idx > 0;
+            const res = await api.runMonitorDailyClose({
+              run_id: r.run_id,
+              refresh_report: refreshReport,
+              settle_paper_book: true,
+              preserve_active: preserveActive,
+            });
+            const scannedBoard = res.scanned_board ?? res.board;
+            latestActiveBoard = res.board;
+            const nextItem = buildBatchItemFromResult(
+              { run_id: r.run_id, title: displayTitle },
+              scannedBoard,
+              res.routine,
+            );
+            setBatchItems((prev) =>
+              prev.map((it) => (it.run_id === r.run_id ? nextItem : it)),
+            );
+            if (
+              (!initialActiveRunId && idx === 0) ||
+              (initialActiveRunId && r.run_id === initialActiveRunId)
+            ) {
+              applyBoard(res.board);
+            }
+          } else {
+            await api.updateMonitor({
+              strategy: { type: "run_dir", run_id: r.run_id },
+            });
+            const scannedBoard = await api.scanMonitor({ refresh_report: refreshReport });
+            latestActiveBoard = scannedBoard;
+            const nextItem = buildBatchItemFromResult(
+              { run_id: r.run_id, title: displayTitle },
+              scannedBoard,
+              null,
+            );
+            setBatchItems((prev) =>
+              prev.map((it) => (it.run_id === r.run_id ? nextItem : it)),
+            );
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : t("monitor.scanFailed");
+          setBatchItems((prev) =>
+            prev.map((it) =>
+              it.run_id === r.run_id ? { ...it, status: "error", error: msg } : it,
+            ),
+          );
+        }
+      }
+
+      if (typeof api.runMonitorDailyClose !== "function" && initialActiveRunId) {
+        try {
+          latestActiveBoard = await api.updateMonitor({
+            strategy: { type: "run_dir", run_id: initialActiveRunId },
+          });
+        } catch {
+          // Keep last scanned board if restoring fails
+        }
+      }
+
+      if (latestActiveBoard) {
+        applyBoard(latestActiveBoard);
+        const finalRunId = latestActiveBoard.strategy?.run_id || initialActiveRunId;
+        await refreshHistory(finalRunId);
+      } else if (initialActiveRunId && !stoppedEarly) {
+        await refreshHistory(initialActiveRunId);
+      }
+      await refreshJournal();
+    } finally {
+      setBatchScanning(false);
+    }
+  };
+
+  const runBatchScanReview = () => {
+    void executeBatchScanReview(runs, false);
+  };
+
+  const stopBatchScanReview = () => {
+    batchCancelRef.current = true;
+  };
+
+  const retryFailedBatchScanReview = () => {
+    const retryIds = new Set(
+      batchItems
+        .filter((it) => it.status === "error" || it.status === "cancelled")
+        .map((it) => it.run_id),
+    );
+    const retryTargets = runs.filter((r) => retryIds.has(r.run_id));
+    if (retryTargets.length > 0) {
+      void executeBatchScanReview(retryTargets, true);
+    }
+  };
+
+  const batchProcessedCount = useMemo(
+    () => batchItems.filter((it) => it.status === "done" || it.status === "error").length,
+    [batchItems],
+  );
+  const batchProgressText = useMemo(
+    () =>
+      t("monitor.batchScanningProgress", {
+        current: Math.min(batchItems.length, batchProcessedCount + 1),
+        total: batchItems.length,
+      }),
+    [batchItems.length, batchProcessedCount, t],
+  );
 
   /** Wipe history for the active strategy, then rescan today as day one. */
   const confirmResetHistory = async () => {
@@ -1338,7 +1559,7 @@ export function Monitor() {
               <button
                 type="button"
                 onClick={() => setMaintainOpen(true)}
-                disabled={saving || scanning || deleting}
+                disabled={saving || scanning || batchScanning || deleting}
                 className="inline-flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground hover:underline disabled:opacity-40 disabled:no-underline disabled:cursor-not-allowed"
               >
                 <Wrench className="h-3.5 w-3.5" />
@@ -1361,7 +1582,7 @@ export function Monitor() {
             onChange={(e) => {
               void switchStrategy(e.target.value);
             }}
-            disabled={saving || scanning || deleting}
+            disabled={saving || scanning || batchScanning || deleting}
             className="w-full px-3 py-2 rounded-md border bg-background text-sm disabled:opacity-50"
           >
             <option value="">{t("monitor.pickRun")}</option>
@@ -1400,7 +1621,7 @@ export function Monitor() {
           <button
             type="button"
             onClick={saveConfig}
-            disabled={saving || scanning || resetting}
+            disabled={saving || scanning || batchScanning || resetting}
             className="inline-flex items-center gap-2 rounded-md border px-3 py-2 text-sm hover:bg-muted disabled:opacity-50"
           >
             {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
@@ -1409,12 +1630,39 @@ export function Monitor() {
           <button
             type="button"
             onClick={runScan}
-            disabled={saving || scanning || resetting || !runId.trim()}
+            disabled={saving || scanning || batchScanning || resetting || !runId.trim()}
             className="inline-flex items-center gap-2 rounded-md bg-primary text-primary-foreground px-3 py-2 text-sm hover:opacity-90 disabled:opacity-50"
           >
             {scanning ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
             {scanning ? t("monitor.scanning") : t("monitor.scanNow")}
           </button>
+          <button
+            id="btn-batch-scan-review"
+            type="button"
+            onClick={runBatchScanReview}
+            disabled={saving || scanning || batchScanning || resetting || runs.length === 0}
+            title={t("monitor.batchScanReviewHint")}
+            className="inline-flex items-center gap-2 rounded-md border border-primary/40 bg-primary/10 px-3 py-2 text-sm font-medium text-primary hover:bg-primary/15 disabled:opacity-50"
+          >
+            {batchScanning ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <ListChecks className="h-4 w-4" />
+            )}
+            {batchScanning
+              ? batchProgressText
+              : t("monitor.batchScanReview", { count: runs.length })}
+          </button>
+          {batchScanning && (
+            <button
+              type="button"
+              onClick={stopBatchScanReview}
+              className="inline-flex items-center gap-1.5 rounded-md border border-destructive/40 px-3 py-2 text-sm text-destructive hover:bg-destructive/5"
+            >
+              <Square className="h-3.5 w-3.5 fill-current" />
+              {t("monitor.batchStop")}
+            </button>
+          )}
           <label
             className="inline-flex items-center gap-2 text-sm text-muted-foreground select-none"
             title={t("monitor.refreshReportHint")}
@@ -1422,7 +1670,7 @@ export function Monitor() {
             <input
               type="checkbox"
               checked={refreshReport}
-              disabled={saving || scanning || resetting}
+              disabled={saving || scanning || batchScanning || resetting}
               onChange={(e) => {
                 const next = e.target.checked;
                 setRefreshReport(next);
@@ -1441,7 +1689,7 @@ export function Monitor() {
           <button
             type="button"
             onClick={() => setResetConfirmOpen(true)}
-            disabled={saving || scanning || resetting || !runId.trim()}
+            disabled={saving || scanning || batchScanning || resetting || !runId.trim()}
             className="inline-flex items-center gap-2 rounded-md border border-destructive/40 px-3 py-2 text-sm text-destructive hover:bg-destructive/5 disabled:opacity-50"
           >
             {resetting ? <Loader2 className="h-4 w-4 animate-spin" /> : <RotateCcw className="h-4 w-4" />}
@@ -1449,6 +1697,20 @@ export function Monitor() {
           </button>
         </div>
       </div>
+
+      {batchPanelOpen && batchItems.length > 0 && (
+        <BatchReviewPanel
+          items={batchItems}
+          running={batchScanning}
+          activeRunId={runId}
+          onStop={stopBatchScanReview}
+          onRetryFailed={retryFailedBatchScanReview}
+          onSelectRun={(targetRunId) => {
+            void switchStrategy(targetRunId);
+          }}
+          onClose={() => setBatchPanelOpen(false)}
+        />
+      )}
 
       {error && (
         <div className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive">
@@ -1464,6 +1726,9 @@ export function Monitor() {
           run_id: r.run_id,
           label: formatRunListOption(r),
         }))}
+        batchRunning={batchScanning}
+        batchProgressLabel={batchScanning ? batchProgressText : undefined}
+        onRunBatchDailyClose={runBatchScanReview}
         onBoardUpdated={(nextBoard) => applyBoard(nextBoard)}
         onFillJournalDraft={applyCopilotJournalDraft}
       />
@@ -1746,7 +2011,7 @@ export function Monitor() {
               <button
                 type="button"
                 onClick={saveDecision}
-                disabled={journalSaving || saving || scanning || resetting || !strategyBound}
+                disabled={journalSaving || saving || scanning || batchScanning || resetting || !strategyBound}
                 className="inline-flex items-center gap-2 rounded-md border px-3 py-2 text-sm hover:bg-muted disabled:opacity-50"
               >
                 {journalSaving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
@@ -1920,7 +2185,7 @@ export function Monitor() {
             <button
               type="button"
               onClick={() => setForecastOpen(true)}
-              disabled={saving || scanning || resetting || !runId.trim()}
+              disabled={saving || scanning || batchScanning || resetting || !runId.trim()}
               className="inline-flex items-center gap-2 rounded-md border px-3 py-1.5 text-sm hover:bg-muted disabled:opacity-50"
             >
               <GitCompare className="h-4 w-4" />

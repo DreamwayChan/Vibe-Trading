@@ -36,6 +36,7 @@ vi.mock("@/lib/api", () => ({
     getRunRegime: vi.fn(),
     inferRunRegime: vi.fn(),
     patchRunRegime: vi.fn(),
+    runMonitorDailyClose: vi.fn(),
   },
 }));
 
@@ -1354,6 +1355,177 @@ describe("Monitor page", () => {
     );
     await waitFor(() => {
       expect(screen.getByRole("button", { name: /forecast compare/i })).toBeEnabled();
+    });
+  });
+
+  it("sequentially scans and reviews all usable strategies one by one and supports retry & board switch", async () => {
+    const user = userEvent.setup();
+    const boardRun1 = {
+      symbols: ["600519.SH"],
+      strategy: { type: "run_dir" as const, run_id: "run_1" },
+      last_scan_at: "2026-02-04T08:30:00+00:00",
+      tradable: true,
+      suggestions: [],
+      holdings: [{ symbol: "600519.SH", weight: 0.5, action: "enter" as const, price: 1500 }],
+      ops: { entered: ["600519.SH"], exited: [], held: [] },
+      schedule: null,
+    };
+    const boardRun2 = {
+      symbols: [],
+      strategy: { type: "run_dir" as const, run_id: "run_2" },
+      last_scan_at: "2026-02-04T08:31:00+00:00",
+      tradable: false,
+      suggestions: [],
+      holdings: [{ symbol: "300750.SZ", weight: 0.5, action: "hold" as const, price: 185 }],
+      ops: { entered: [], exited: ["002594.SZ"], held: ["300750.SZ"] },
+      conviction: {
+        as_of: "2026-02-04",
+        max_focus: 3,
+        focus_symbols: ["300750.SZ"],
+        stance: "actionable",
+        headline: "Top 1 聚焦 300750.SZ",
+        items: [],
+      },
+      trade_plan: {
+        as_of: "2026-02-04",
+        exec_session: "2026-02-05",
+        total_capital: 200000,
+        effective_cash: 150000,
+        max_positions: 3,
+        held_count: 0,
+        slots_available: 3,
+        max_stop_loss_pct: 0.1,
+        risk_per_trade_pct: 0.015,
+        summary_note: "聚焦 300750.SZ",
+        position_actions: [],
+        entry_plans: [
+          {
+            symbol: "300750.SZ",
+            action: "buy_focus",
+            title: "共振焦点买入 · 200 股",
+            ref_close: 185,
+            planned_shares: 200,
+            planned_amount: 37000,
+            capital_weight: 0.185,
+            held_shares: 0,
+            sellable_shares: 0,
+            broker_tip: "限价低吸",
+            reason: "五维共振",
+            warnings: [],
+          },
+        ],
+      },
+      schedule: null,
+    };
+
+    vi.mocked(api.getMonitor).mockResolvedValue(boardRun1);
+    vi.mocked(api.updateMonitor).mockImplementation(async (body) =>
+      body.strategy?.run_id === "run_2" ? boardRun2 : boardRun1,
+    );
+    vi.mocked(api.listRuns).mockResolvedValue([
+      { run_id: "run_1", status: "success", created_at: "2026-02-01", title: "消费龙头", has_signal_engine: true },
+      { run_id: "run_2", status: "success", created_at: "2026-02-02", title: "新能源主线", has_signal_engine: true },
+      { run_id: "run_3", status: "success", created_at: "2026-02-03", title: "算力硬件", has_signal_engine: true },
+    ]);
+
+    let run3Attempts = 0;
+    vi.mocked(api.runMonitorDailyClose).mockImplementation(async (body) => {
+      if (body?.run_id === "run_1") {
+        return {
+          routine: {
+            as_of: "2026-02-04",
+            run_id: "run_1",
+            steps: [],
+            digest_markdown: "### 消费龙头盘后复盘简报",
+          },
+          board: boardRun1,
+          scanned_board: boardRun1,
+        };
+      }
+      if (body?.run_id === "run_2") {
+        return {
+          routine: {
+            as_of: "2026-02-04",
+            run_id: "run_2",
+            steps: [],
+            conviction: boardRun2.conviction,
+            trade_plan: boardRun2.trade_plan,
+            paper_book: { as_of: "2026-02-04", nav: 103500, fill_count: 2 },
+            digest_markdown: "### 新能源主线盘后复盘简报",
+          },
+          board: boardRun1,
+          scanned_board: boardRun2,
+        };
+      }
+      run3Attempts += 1;
+      if (run3Attempts === 1) {
+        throw new Error("Tushare timeout");
+      }
+      const boardRun3 = {
+        ...boardRun1,
+        strategy: { type: "run_dir" as const, run_id: "run_3" },
+        holdings: [],
+        ops: { entered: [], exited: [], held: [] },
+      };
+      return {
+        routine: {
+          as_of: "2026-02-04",
+          run_id: "run_3",
+          steps: [],
+          digest_markdown: "### 算力硬件盘后复盘简报",
+        },
+        board: boardRun1,
+        scanned_board: boardRun3,
+      };
+    });
+
+    render(
+      <MemoryRouter>
+        <Monitor />
+      </MemoryRouter>,
+    );
+
+    const batchBtn = await screen.findByRole("button", { name: /Scan & review all \(3\)/i });
+    await user.click(batchBtn);
+
+    const panel = await screen.findByTestId("batch-review-panel");
+    await waitFor(() => {
+      expect(within(panel).getByText(/Completed 2\/3 strategies/i)).toBeInTheDocument();
+    });
+
+    // Verify sequential calls for all 3 strategies
+    expect(api.runMonitorDailyClose).toHaveBeenCalledTimes(3);
+    expect(vi.mocked(api.runMonitorDailyClose).mock.calls.map((c) => c[0]?.run_id)).toEqual([
+      "run_1",
+      "run_2",
+      "run_3",
+    ]);
+
+    // Verify signals, ops, paper fills, and error message appear in panel
+    expect(within(panel).getByText(/\+Entered 600519\.SH/)).toBeInTheDocument();
+    expect(within(panel).getByText(/-Exited 002594\.SZ/)).toBeInTheDocument();
+    expect(within(panel).getByText(/Buy plan: 300750\.SZ/)).toBeInTheDocument();
+    expect(within(panel).getByText(/Paper fills 2/)).toBeInTheDocument();
+    expect(within(panel).getByText("Tushare timeout")).toBeInTheDocument();
+
+    // Retry failed run_3
+    await user.click(within(panel).getByRole("button", { name: /Retry unfinished \(1\)/i }));
+    await waitFor(() => {
+      expect(within(panel).getByText(/Completed 3\/3 strategies/i)).toBeInTheDocument();
+    });
+    expect(api.runMonitorDailyClose).toHaveBeenCalledTimes(4);
+
+    // Toggle inline briefing for run_2
+    const row2 = within(panel).getByTestId("batch-review-row-run_2");
+    await user.click(within(row2).getByRole("button", { name: /Briefing/i }));
+    expect(within(row2).getByText(/新能源主线盘后复盘简报/)).toBeInTheDocument();
+
+    // Switch active board to run_2 directly from the panel
+    await user.click(within(row2).getByRole("button", { name: /Open board/i }));
+    await waitFor(() => {
+      expect(api.updateMonitor).toHaveBeenCalledWith({
+        strategy: { type: "run_dir", run_id: "run_2" },
+      });
     });
   });
 });

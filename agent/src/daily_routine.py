@@ -18,21 +18,51 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from src.monitor.models import MonitorConfig
-from src.monitor.scan import run_monitor_scan
-from src.monitor.store import load_monitor, save_monitor
+from src.monitor.models import MonitorConfig, StrategyRef
+from src.monitor.scan import run_monitor_scan, validate_strategy_ref
+from src.monitor.store import (
+    board_id_for_strategy,
+    get_active_board_id,
+    load_board_for_strategy,
+    load_monitor,
+    save_board,
+    save_monitor,
+)
 
 logger = logging.getLogger(__name__)
+
+
+def list_usable_strategy_run_ids(runs_root: Path | None = None) -> list[str]:
+    """Return newest-first non-archived backtest run IDs that carry ``signal_engine.py``."""
+    from src.api.helpers import RUNS_DIR
+
+    root = runs_root or RUNS_DIR
+    if not root.is_dir():
+        return []
+    dirs = sorted(
+        (d for d in root.iterdir() if d.is_dir()),
+        key=lambda d: d.name,
+        reverse=True,
+    )
+    run_ids: list[str] = []
+    for d in dirs:
+        if (d / "code" / "signal_engine.py").is_file() and not (d / "ARCHIVED").is_file():
+            run_ids.append(d.name)
+    return run_ids
 
 
 def run_daily_close_routine(
     *,
     as_of: dt.date | str | None = None,
+    run_id: str | None = None,
     config: MonitorConfig | None = None,
     run_market_pick: bool = False,
     settle_paper_book: bool = True,
+    refresh_report: bool = False,
+    preserve_active: bool = False,
     runs_root: Path | None = None,
     paper_root: Path | str | None = None,
+    strategy_store: Any | None = None,
 ) -> dict[str, Any]:
     """Execute the post-close pipeline and return a structured summary + digest."""
     target_date = (
@@ -62,10 +92,28 @@ def run_daily_close_routine(
             logger.warning("daily routine market_pick skipped: %s", exc)
             steps.append({"step": "market_pick", "ok": False, "error": str(exc)})
 
-    board = config if config is not None else load_monitor()
-    updated = run_monitor_scan(board, as_of=target_date, runs_root=runs_root)
+    clean_target_id = str(run_id or "").strip()
+    if config is not None:
+        board = config
+    elif clean_target_id:
+        target_ref = StrategyRef(type="run_dir", run_id=clean_target_id)
+        validate_strategy_ref(target_ref, runs_root=runs_root)
+        board = load_board_for_strategy(target_ref)
+    else:
+        board = load_monitor()
+
+    updated = run_monitor_scan(
+        board,
+        as_of=target_date,
+        runs_root=runs_root,
+        refresh_report=refresh_report,
+        strategy_store=strategy_store,
+    )
     if config is None:
-        save_monitor(updated)
+        if preserve_active and get_active_board_id() != "draft":
+            save_board(board_id_for_strategy(updated.strategy), updated)
+        else:
+            save_monitor(updated)
     steps.append(
         {
             "step": "monitor_scan",
@@ -79,13 +127,17 @@ def run_daily_close_routine(
     is_provisional = any(s.provisional for s in updated.suggestions) or any(
         h.provisional for h in updated.holdings
     )
-    run_id = str(getattr(updated.strategy, "run_id", "") or "").strip()
-    if settle_paper_book and run_id and not is_provisional:
+    resolved_run_id = str(getattr(updated.strategy, "run_id", "") or "").strip()
+    if settle_paper_book and resolved_run_id and not is_provisional:
         try:
             from src.paper_book.book import resolve_run_dir
             from src.paper_book.soak import step_range
 
-            r_dir = (runs_root / run_id) if runs_root is not None else resolve_run_dir(run_id)
+            r_dir = (
+                (runs_root / resolved_run_id)
+                if runs_root is not None
+                else resolve_run_dir(resolved_run_id)
+            )
             win = step_range(
                 start=as_of_iso,
                 end=as_of_iso,
@@ -108,11 +160,62 @@ def run_daily_close_routine(
     digest = render_daily_digest(updated, as_of=as_of_iso, paper_summary=paper_summary)
     return {
         "as_of": as_of_iso,
+        "run_id": resolved_run_id or None,
         "steps": steps,
+        "tradable": updated.tradable,
+        "holdings_count": len(updated.holdings),
+        "ops": updated.ops.to_dict(),
         "conviction": updated.conviction,
         "trade_plan": updated.trade_plan,
         "paper_book": paper_summary,
         "digest_markdown": digest,
+    }
+
+
+def run_batch_daily_close_routine(
+    *,
+    run_ids: list[str] | None = None,
+    as_of: dt.date | str | None = None,
+    run_market_pick: bool = False,
+    settle_paper_book: bool = True,
+    refresh_report: bool = False,
+    runs_root: Path | None = None,
+    paper_root: Path | str | None = None,
+    strategy_store: Any | None = None,
+) -> dict[str, Any]:
+    """Sequentially scan and review multiple strategy runs (fail-soft per run)."""
+    targets = (
+        [str(r).strip() for r in run_ids if str(r).strip()]
+        if run_ids is not None
+        else list_usable_strategy_run_ids(runs_root=runs_root)
+    )
+    items: list[dict[str, Any]] = []
+    succeeded = 0
+    failed = 0
+    for idx, rid in enumerate(targets):
+        try:
+            res = run_daily_close_routine(
+                as_of=as_of,
+                run_id=rid,
+                run_market_pick=(run_market_pick and idx == 0),
+                settle_paper_book=settle_paper_book,
+                refresh_report=refresh_report,
+                preserve_active=True,
+                runs_root=runs_root,
+                paper_root=paper_root,
+                strategy_store=strategy_store,
+            )
+            succeeded += 1
+            items.append({"run_id": rid, "ok": True, "routine": res})
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("batch daily-close failed for %s: %s", rid, exc)
+            failed += 1
+            items.append({"run_id": rid, "ok": False, "error": str(exc)})
+    return {
+        "total": len(targets),
+        "succeeded": succeeded,
+        "failed": failed,
+        "items": items,
     }
 
 
@@ -162,15 +265,25 @@ def render_daily_digest(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run 16:30 post-close personal trading routine")
     parser.add_argument("--date", default="", help="Session date YYYY-MM-DD (default: today)")
+    parser.add_argument("--run-id", default="", help="Specific strategy run_id (default: active board)")
+    parser.add_argument("--all", action="store_true", help="Scan and review all usable strategy runs")
     parser.add_argument("--with-market-pick", action="store_true", help="Also run Market Pick scan")
     parser.add_argument("--no-paper-book", action="store_true", help="Skip paper-book settlement")
     args = parser.parse_args(argv)
 
-    result = run_daily_close_routine(
-        as_of=args.date or None,
-        run_market_pick=args.with_market_pick,
-        settle_paper_book=not args.no_paper_book,
-    )
+    if args.all:
+        result = run_batch_daily_close_routine(
+            as_of=args.date or None,
+            run_market_pick=args.with_market_pick,
+            settle_paper_book=not args.no_paper_book,
+        )
+    else:
+        result = run_daily_close_routine(
+            as_of=args.date or None,
+            run_id=args.run_id or None,
+            run_market_pick=args.with_market_pick,
+            settle_paper_book=not args.no_paper_book,
+        )
     sys.stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
     return 0
 

@@ -479,3 +479,98 @@ def test_conviction_loads_sector_ranks_from_real_market_pick_member_layout(
     assert ranks["600519.SH"][0] == "食品饮料"
 
 
+def test_daily_close_targeted_run_preserves_active_board_and_batch_helper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sequential post-close review scans target run_id while keeping active board synced."""
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.delenv("API_AUTH_KEY", raising=False)
+    monkeypatch.setattr(api_server, "_API_KEY", "")
+
+    runs_root = tmp_path / "runs"
+    monkeypatch.setattr("src.api.helpers.RUNS_DIR", runs_root)
+    monkeypatch.setattr("src.monitor.scan.RUNS_DIR", runs_root)
+
+    def _create_run(rid: str, codes: list[str], *, archived: bool = False) -> None:
+        rdir = runs_root / rid
+        (rdir / "code").mkdir(parents=True)
+        (rdir / "code" / "signal_engine.py").write_text(
+            "\n".join(
+                [
+                    "import pandas as pd",
+                    "class SignalEngine:",
+                    "    def generate(self, data_map):",
+                    "        return {c: pd.Series(0.5, index=df.index) for c, df in data_map.items()}",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        (rdir / "config.json").write_text(
+            json.dumps({"source": "auto", "interval": "1D", "codes": codes}),
+            encoding="utf-8",
+        )
+        if archived:
+            (rdir / "ARCHIVED").write_text("retired", encoding="utf-8")
+
+    _create_run("20260201_010000_run_a", ["000001.SZ"])
+    _create_run("20260202_010000_run_b", ["300750.SZ"])
+    _create_run("20260203_010000_run_arch", ["600519.SH"], archived=True)
+
+    frame = _make_ohlcv([20.0 + 0.2 * i for i in range(25)])
+    monkeypatch.setattr(
+        "src.monitor.scan._fetch_universe_ohlcv",
+        lambda universe, **kw: ({s: frame.copy() for s in universe}, {}),
+    )
+    monkeypatch.setattr(
+        "src.monitor.scan._apply_same_day_overlay",
+        lambda dm, **kw: (dm, {k: False for k in dm}, {}),
+    )
+
+    from src.daily_routine import list_usable_strategy_run_ids, run_batch_daily_close_routine
+    from src.monitor.store import get_active_board_id, load_board
+
+    usable_ids = list_usable_strategy_run_ids(runs_root=runs_root)
+    assert usable_ids == ["20260202_010000_run_b", "20260201_010000_run_a"]
+
+    # Active board is run_a
+    save_monitor(
+        MonitorConfig(
+            symbols=["000001.SZ"],
+            strategy=StrategyRef(type="run_dir", run_id="20260201_010000_run_a"),
+        )
+    )
+    assert get_active_board_id() == "run_20260201_010000_run_a"
+
+    client = TestClient(api_server.app, client=("127.0.0.1", 50000))
+    res_b = client.post(
+        "/monitor/daily-close",
+        json={
+            "as_of": "2026-02-04",
+            "run_id": "20260202_010000_run_b",
+            "preserve_active": True,
+            "settle_paper_book": False,
+        },
+    )
+    assert res_b.status_code == 200, res_b.text
+    body = res_b.json()
+    assert body["routine"]["run_id"] == "20260202_010000_run_b"
+    assert body["scanned_board"]["strategy"]["run_id"] == "20260202_010000_run_b"
+    assert body["scanned_board"]["holdings"][0]["symbol"] == "300750.SZ"
+    # Active board stayed on run_a!
+    assert body["board"]["strategy"]["run_id"] == "20260201_010000_run_a"
+    assert get_active_board_id() == "run_20260201_010000_run_a"
+    assert load_board("run_20260202_010000_run_b").last_scan_at is not None
+
+    # Batch routine scans all usable runs and is fail-soft on an invalid run_id
+    batch = run_batch_daily_close_routine(
+        run_ids=["20260201_010000_run_a", "nonexistent_run", "20260202_010000_run_b"],
+        as_of="2026-02-04",
+        settle_paper_book=False,
+        runs_root=runs_root,
+    )
+    assert batch["total"] == 3
+    assert batch["succeeded"] == 2
+    assert batch["failed"] == 1
+
+
+

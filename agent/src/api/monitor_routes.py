@@ -31,6 +31,7 @@ from src.monitor.store import (
     load_day_snapshot,
     load_forecast_snapshot,
     load_monitor,
+    save_board,
     save_forecast_snapshot,
     save_monitor,
 )
@@ -412,6 +413,9 @@ class AdvisoryRequest(BaseModel):
 
 class DailyCloseRequest(BaseModel):
     as_of: Optional[str] = None
+    run_id: Optional[str] = None
+    refresh_report: bool = False
+    preserve_active: bool = False
     with_market_pick: bool = False
     settle_paper_book: bool = True
 
@@ -1074,11 +1078,16 @@ def register_monitor_routes(
         """Run the 16:30 post-close routine (scan + conviction + trade plan + paper book)."""
         from src.daily_routine import run_daily_close_routine
 
+        target_run_id = (body.run_id or "").strip() or None
         try:
             result = run_daily_close_routine(
                 as_of=body.as_of,
+                run_id=target_run_id,
                 run_market_pick=body.with_market_pick,
                 settle_paper_book=body.settle_paper_book,
+                refresh_report=bool(body.refresh_report),
+                preserve_active=bool(body.preserve_active),
+                strategy_store=_strategy_store(),
             )
         except MonitorScanError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1087,9 +1096,22 @@ def register_monitor_routes(
         except Exception as exc:  # noqa: BLE001
             logger.exception("daily-close routine failed")
             raise HTTPException(status_code=500, detail=f"daily-close failed: {exc}") from exc
-        board = load_monitor()
+
+        active_board = _sync_board_trade_plan(load_monitor(), fetch_live=False)
+        if active_board.strategy.run_id or active_board.strategy.shadow_id:
+            try:
+                save_board(board_id_for_strategy(active_board.strategy), active_board)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("active board trade_plan sync save skipped: %s", exc)
+
+        scanned_board = active_board
+        if target_run_id and (active_board.strategy.run_id or "").strip() != target_run_id:
+            scanned_board = load_board_for_strategy(
+                StrategyRef(type="run_dir", run_id=target_run_id)
+            )
         return {
             "routine": result,
-            "board": _to_response(board).model_dump(),
+            "board": _to_response(active_board).model_dump(),
+            "scanned_board": _to_response(scanned_board).model_dump(),
         }
 
