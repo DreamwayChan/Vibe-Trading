@@ -46,11 +46,15 @@ def assign_board_scores(
     *,
     market_regime: str | None,
     catalog_gates: dict[str, CatalogBookGate] | None = None,
+    allow_bear_huddle: bool = False,
 ) -> tuple[BoardScore | None, Stance]:
     """Fill live_score / rank and pick a recommended board under the regime.
 
     Rank order stays RS − knife among boards with enough names. Recommendation
-    then walks that list and skips below-MA20 / empty-catalog rows.
+    then walks that list and skips below-MA20 / empty-catalog rows. When
+    ``market_regime == "bear"``, recommendation stays closed unless
+    ``allow_bear_huddle`` confirms an active non-ebbing weak-market huddle,
+    in which case the top positive-RS board above MA20 is capped at ``half_watch``.
     """
     gates = catalog_gates or {}
     scored: list[BoardScore] = []
@@ -89,8 +93,19 @@ def assign_board_scores(
         row.rank = index
         row.skip_reason = recommend_skip(row, catalog_gates=gates)
 
-    if market_regime == "bear" or market_regime is None:
+    if market_regime is None:
         return None, "none"
+    if market_regime == "bear":
+        if not allow_bear_huddle:
+            return None, "none"
+        huddle_picks = [
+            row
+            for row in ranked
+            if not row.skip_reason and float(row.live_score or 0.0) > 0.0
+        ]
+        if not huddle_picks:
+            return None, "none"
+        return huddle_picks[0], "half_watch"
     tradable = [row for row in ranked if not row.skip_reason]
     if not tradable:
         return None, "half_watch"
@@ -151,6 +166,24 @@ def build_reason(
     """One-line Chinese copy for the hero card."""
     prefix = _regime_prefix(market_regime, horizons=horizons)
     if market_regime == "bear":
+        if winner is not None and stance == "half_watch":
+            rs = winner.rs_share * 100 if winner.rs_share is not None else 0.0
+            knife = winner.knife_share * 100 if winner.knife_share is not None else 0.0
+            huddle_prefix = (
+                "沪深300中期偏空，但局部弱势抱团生效（最高半仓观察，一旦抱团瓦解或退潮立即关门）："
+            )
+            bits = [
+                f"强势 {rs:.0f}%",
+                f"刀口 {knife:.0f}%",
+                f"可分类 {winner.classified} 只",
+                "弱势抱团/半仓观望",
+            ]
+            text = huddle_prefix + f"{winner.name}：" + "；".join(bits)
+            if winner.catalog_name:
+                text += f"。已有研究配方「{winner.catalog_name}」，可去优选板块对照。"
+            if breadth_summary:
+                text += f" ｜ {breadth_summary}"
+            return text
         return f"{prefix} ｜ {breadth_summary}" if breadth_summary else prefix
     if winner is None or stance == "none":
         if breadth_capped and breadth_summary:

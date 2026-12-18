@@ -34,11 +34,17 @@ def build_factor_card(
         "ic_in": round(verdict.ic_in, 4),
         "ic_out": round(verdict.ic_out, 4),
         "t_out": round(verdict.t_out, 2),
-        "applies_when": {"wind_states": ["launch", "main"], "wind_state_now": wind.get("state")},
+        "applies_when": {
+            "wind_states": ["launch", "main"],
+            "wind_state_now": wind.get("state"),
+            "anchor_not_nuclear": True,
+            "anchor_state_now": wind.get("anchor_state"),
+        },
         "retire_when": {
             "rolling_ic_window": DECAY_WINDOW,
             "rolling_ic_below": DECAY_FLOOR,
             "wind_states": ["fade", "dormant"],
+            "anchor_states": ["leader_nuclear"],
         },
     })
 

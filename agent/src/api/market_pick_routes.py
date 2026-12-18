@@ -130,6 +130,7 @@ class MarketPickStatusResponse(BaseModel):
     scanning: bool = False
     warm_running: bool = False
     clist_ready: bool = True
+    offline_ready: bool = False
     cooldown_remaining_s: float = 0.0
     trip_count_today: int = 0
     probe_fails_today: int = 0
@@ -266,9 +267,17 @@ def register_market_pick_routes(
             save_day_snapshot(result)
         finally:
             _SCAN_LOCK.release()
-        # Coverage < 1.0 (cold/paused cache) or TTL-refresh work pending: fill it
-        # in the background instead of inside the next scan.
-        _start_warm_up()
+        # Routine scans run 100% offline for board taxonomy and must NEVER spawn
+        # background Eastmoney clist traffic. Only trigger background warm-up on
+        # an explicit ``refresh_lists=True`` sync or a completely cold install
+        # whose board taxonomy resolved zero constituent symbols.
+        is_cold_empty = (
+            result is not None
+            and bool(result.boards)
+            and (result.member_coverage is not None and result.member_coverage <= 0.0)
+        )
+        if body.refresh_lists or is_cold_empty:
+            _start_warm_up()
         return MarketPickResponse(result=_result_response(result), cached=False)
 
     @app.get(

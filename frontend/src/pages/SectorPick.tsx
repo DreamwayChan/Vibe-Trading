@@ -634,7 +634,7 @@ export function SectorPick() {
         </div>
       </div>
 
-      <SectorWindPanel keys={[...enabled]} />
+      <SectorWindPanel keys={[...enabled]} selectedAsOf={historyAsOf} />
 
       <p className="text-xs text-muted-foreground">{t("sectorPick.disclaimer")}</p>
     </div>

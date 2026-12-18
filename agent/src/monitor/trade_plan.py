@@ -39,6 +39,7 @@ PlanAction = Literal[
     "hold_external",
     "slot_full_watch",
     "skip_small_delta",
+    "climate_wait_watch",
 ]
 
 PriceSource = Literal["live", "close", "cost_fallback"]
@@ -589,6 +590,9 @@ def build_trade_plan(
     entry_plans: list[PlannedOrder] = []
     remaining_cash = max(0.0, cash_left)
     slots_remaining = slots_left
+    climate_block_new_open = bool(
+        getattr(conviction, "climate_veto", None) or conviction.stance == "defensive"
+    )
 
     for sym in conviction.focus_symbols:
         if sym in held_map:
@@ -617,6 +621,44 @@ def build_trade_plan(
         chase_cap = round(min(ref * 1.038, ref + 0.85 * atr_val), 2)
         target_px = round(ref + 2.0 * risk_per_share, 2)
         rr_ratio = round((target_px - ref) / risk_per_share, 2)
+
+        if climate_block_new_open:
+            veto_tag = str(getattr(conviction, "climate_veto", None) or "defensive")
+            veto_label_map = {
+                "market_bear": "沪深300中长期偏空",
+                "breadth_cold": "全市场退潮冰点",
+                "huddle_collapse": "核心抱团瓦解补跌",
+            }
+            veto_desc = veto_label_map.get(veto_tag, "大盘气候防守门禁")
+            entry_plans.append(
+                PlannedOrder(
+                    symbol=sym,
+                    action="climate_wait_watch",
+                    title="气候偏空暂缓新开 · 右侧观察锚",
+                    ref_close=round(ref, 3),
+                    planned_shares=0,
+                    planned_amount=0.0,
+                    capital_weight=0.0,
+                    ideal_buy_low=ideal_low,
+                    ideal_buy_high=ideal_high,
+                    chase_stop_above=chase_cap,
+                    stop_price=stop_px,
+                    stop_distance_pct=round(stop_pct, 4),
+                    target_price=target_px,
+                    reward_risk_ratio=rr_ratio,
+                    prev_close=entry_prev_close,
+                    price_source=entry_px_src,
+                    stars=conv.stars,
+                    board_name=conv.board_name,
+                    broker_tip=(
+                        f"【{exec_session} 气候禁开纪律】{veto_desc}否决新开仓，实盘严禁挂新买单（0 股）；"
+                        f"仅将其保留为右侧观察锚（观察支撑带 ¥{ideal_low:.2f}~¥{ideal_high:.2f}，结构防守位 ¥{stop_px:.2f}），待指数/赚钱效应转暖后再低吸。"
+                    ),
+                    reason="；".join(conv.evidence[:2]) or "策略虚拟在持观察标的",
+                    warnings=list(conv.cautions),
+                )
+            )
+            continue
 
         if slots_remaining <= 0:
             entry_plans.append(
@@ -732,6 +774,7 @@ def build_trade_plan(
         slots_remaining -= 1
 
     buy_n = sum(1 for row in entry_plans if row.action == "buy_focus")
+    watch_n = sum(1 for row in entry_plans if row.action == "climate_wait_watch")
     exit_n = sum(1 for row in position_actions if row.action in ("stop_exit", "signal_exit"))
     ext_n = sum(1 for row in position_actions if row.action == "hold_external")
     if exit_n and buy_n:
@@ -753,6 +796,11 @@ def build_trade_plan(
             )
         else:
             note = f"次日（{exec_session}）计划：现有 {kept_slots} 只持仓守住止损线续持，无需频繁折腾调仓。"
+    elif watch_n > 0:
+        note = (
+            f"次日（{exec_session}）计划：大盘气候偏空否决新开仓，守住现金观望"
+            f"（仅保留 {watch_n} 只右侧观察锚，待指数企稳转暖再低吸）。"
+        )
     else:
         note = f"次日（{exec_session}）计划：空仓等待，无高确定性买点就是最好的防守。"
 

@@ -193,7 +193,8 @@ def test_parse_tencent_batch_text(monkeypatch: pytest.MonkeyPatch) -> None:
 
     body = (
         f'v_sz002262="{_tencent_payload(code="002262", name="恩华药业", last="28.91", open_px="28.60", high="29.00", low="28.40", volume="100")}";\n'
-        f'v_sz300016="{_tencent_payload(code="300016", name="北陆药业", last="10.50", open_px="10.20", high="10.60", low="10.10", volume="200")}";'
+        f'v_sz300016="{_tencent_payload(code="300016", name="北陆药业", last="10.50", open_px="10.20", high="10.60", low="10.10", volume="200")}";\n'
+        f'v_sh688082="{_tencent_payload(code="688082", name="盛美上海", last="260.38", open_px="263.00", high="265.00", low="257.31", volume="2779545")}";'
     )
 
     class _Resp:
@@ -204,11 +205,14 @@ def test_parse_tencent_batch_text(monkeypatch: pytest.MonkeyPatch) -> None:
         "_direct_session",
         lambda: SimpleNamespace(get=lambda *a, **k: _Resp()),
     )
-    hits = live_bar._quote_tencent_batch(["002262.SZ", "300016.SZ"])
-    assert set(hits) == {"002262.SZ", "300016.SZ"}
+    hits = live_bar._quote_tencent_batch(["002262.SZ", "300016.SZ", "688082.SH"])
+    assert set(hits) == {"002262.SZ", "300016.SZ", "688082.SH"}
     assert hits["002262.SZ"].last == pytest.approx(28.91)
+    assert hits["002262.SZ"].volume == pytest.approx(100.0)
     assert hits["002262.SZ"].high == pytest.approx(29.0)
     assert hits["002262.SZ"].low == pytest.approx(28.4)
+    # STAR 688 volume in shares is normalized to 100-share lots (手)
+    assert hits["688082.SH"].volume == pytest.approx(27795.45)
 
 
 def test_scan_marks_provisional_when_overlay_applies(

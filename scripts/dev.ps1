@@ -85,12 +85,12 @@ function Test-ServiceRunning([string]$Service) {
     return (Test-ProcessAlive $procId)
 }
 
-function Test-UrlReady([string]$Url) {
+function Test-UrlReady([string]$Url, [int]$TimeoutMs = 3000) {
     try {
         $req = [System.Net.HttpWebRequest]::Create($Url)
         $req.Method = "GET"
-        $req.Timeout = 2000
-        $req.ReadWriteTimeout = 2000
+        $req.Timeout = $TimeoutMs
+        $req.ReadWriteTimeout = $TimeoutMs
         $resp = $req.GetResponse()
         $code = [int]$resp.StatusCode
         $resp.Close()
@@ -98,6 +98,19 @@ function Test-UrlReady([string]$Url) {
     } catch {
         return $false
     }
+}
+
+function Test-ServiceHealthy([string]$Service, [int]$Attempts = 2, [int]$TimeoutMs = 3000) {
+    $url = Get-ServiceUrl $Service
+    for ($i = 1; $i -le $Attempts; $i++) {
+        if (Test-UrlReady -Url $url -TimeoutMs $TimeoutMs) {
+            return $true
+        }
+        if ($i -lt $Attempts) {
+            Start-Sleep -Milliseconds 400
+        }
+    }
+    return $false
 }
 
 function Find-RepoPortOwner([int]$Port) {
@@ -156,11 +169,19 @@ function Start-DetachedViaPython {
 
 function Start-Backend {
     $url = Get-ServiceUrl "backend"
-    if (Test-ServiceRunning "backend") {
-        Write-Host ("  [SKIP] backend already running (PID={0})" -f (Get-StoredPid "backend")) -ForegroundColor Yellow
-        return
-    }
-    if (Test-UrlReady $url) {
+    $running = Test-ServiceRunning "backend"
+    $portOwners = Find-RepoPortOwner -Port $BackendPort
+    if ($running -or $portOwners.Count -gt 0) {
+        if (Test-ServiceHealthy -Service "backend" -Attempts 2 -TimeoutMs 3000) {
+            $pidLabel = if ($running) { Get-StoredPid "backend" } else { ($portOwners -join ",") }
+            Write-Host ("  [SKIP] backend already running and healthy (PID={0})" -f $pidLabel) -ForegroundColor Yellow
+            return
+        }
+        $staleLabel = if ($running) { Get-StoredPid "backend" } else { ($portOwners -join ",") }
+        Write-Host ("  [WARN] backend process (PID={0}) is unresponsive on {1}; restarting..." -f $staleLabel, $url) -ForegroundColor Yellow
+        Stop-ServiceByName "backend"
+        Start-Sleep -Milliseconds 500
+    } elseif (Test-UrlReady $url) {
         Write-Host ("  [SKIP] backend already reachable at {0}" -f $url) -ForegroundColor Yellow
         return
     }
@@ -179,11 +200,19 @@ function Start-Backend {
 
 function Start-Frontend {
     $url = Get-ServiceUrl "frontend"
-    if (Test-ServiceRunning "frontend") {
-        Write-Host ("  [SKIP] frontend already running (PID={0})" -f (Get-StoredPid "frontend")) -ForegroundColor Yellow
-        return
-    }
-    if (Test-UrlReady $url) {
+    $running = Test-ServiceRunning "frontend"
+    $portOwners = Find-RepoPortOwner -Port $FrontendPort
+    if ($running -or $portOwners.Count -gt 0) {
+        if (Test-ServiceHealthy -Service "frontend" -Attempts 2 -TimeoutMs 3000) {
+            $pidLabel = if ($running) { Get-StoredPid "frontend" } else { ($portOwners -join ",") }
+            Write-Host ("  [SKIP] frontend already running and healthy (PID={0})" -f $pidLabel) -ForegroundColor Yellow
+            return
+        }
+        $staleLabel = if ($running) { Get-StoredPid "frontend" } else { ($portOwners -join ",") }
+        Write-Host ("  [WARN] frontend process (PID={0}) is unresponsive on {1}; restarting..." -f $staleLabel, $url) -ForegroundColor Yellow
+        Stop-ServiceByName "frontend"
+        Start-Sleep -Milliseconds 500
+    } elseif (Test-UrlReady $url) {
         Write-Host ("  [SKIP] frontend already reachable at {0}" -f $url) -ForegroundColor Yellow
         return
     }
@@ -231,6 +260,11 @@ function Wait-ServiceReady([string]$Service, [int]$MaxSeconds = 35) {
         Start-Sleep -Seconds 1
     }
     Write-Host (" timeout after {0}s (check {1})" -f $MaxSeconds, (Get-LogFile $Service)) -ForegroundColor Red
+    $logFile = Get-LogFile $Service
+    if (Test-Path $logFile) {
+        Write-Host ("--- Last 25 lines of {0} ---" -f $logFile) -ForegroundColor Yellow
+        Get-Content -Path $logFile -Tail 25 | ForEach-Object { Write-Host "  $_" }
+    }
     return $false
 }
 
@@ -300,12 +334,12 @@ switch ($Command) {
     { $_ -in @("up", "start") } {
         Start-Backend
         Start-Frontend
-        $okBack = Wait-ServiceReady -Service "backend" -MaxSeconds 35
-        $okFront = Wait-ServiceReady -Service "frontend" -MaxSeconds 30
+        $okBack = Wait-ServiceReady -Service "backend" -MaxSeconds 60
+        $okFront = Wait-ServiceReady -Service "frontend" -MaxSeconds 40
         if (-not ($okBack -and $okFront)) {
-            Write-Host "Startup failed; stopping partial services..." -ForegroundColor Red
-            Stop-ServiceByName "frontend"
-            Stop-ServiceByName "backend"
+            Write-Host "Startup failed; cleaning up failed service(s)..." -ForegroundColor Red
+            if (-not $okFront) { Stop-ServiceByName "frontend" }
+            if (-not $okBack)  { Stop-ServiceByName "backend" }
             exit 1
         }
         Show-Urls
@@ -323,11 +357,11 @@ switch ($Command) {
         Start-Sleep -Milliseconds 500
         if ($Target -in @("all", "backend")) {
             Start-Backend
-            if (-not (Wait-ServiceReady -Service "backend" -MaxSeconds 35)) { exit 1 }
+            if (-not (Wait-ServiceReady -Service "backend" -MaxSeconds 60)) { exit 1 }
         }
         if ($Target -in @("all", "frontend")) {
             Start-Frontend
-            if (-not (Wait-ServiceReady -Service "frontend" -MaxSeconds 30)) { exit 1 }
+            if (-not (Wait-ServiceReady -Service "frontend" -MaxSeconds 40)) { exit 1 }
         }
         Show-Urls
     }

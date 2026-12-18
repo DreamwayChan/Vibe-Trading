@@ -57,6 +57,7 @@ def run_daily_close_routine(
     run_id: str | None = None,
     config: MonitorConfig | None = None,
     run_market_pick: bool = False,
+    refresh_microstructure: bool = False,
     settle_paper_book: bool = True,
     refresh_report: bool = False,
     preserve_active: bool = False,
@@ -72,6 +73,29 @@ def run_daily_close_routine(
     )
     as_of_iso = target_date.isoformat()
     steps: list[dict[str, Any]] = []
+
+    if refresh_microstructure:
+        from src.data import ingest as data_ingest
+
+        for ds_name, ds_kwargs in (
+            ("market_breadth", {"end": as_of_iso}),
+            ("dragon_tiger", {"end": as_of_iso, "max_sessions": 5}),
+            ("hot_rank", {"end": as_of_iso}),
+        ):
+            try:
+                job_payload = data_ingest.run(ds_name, **ds_kwargs)
+                rep = job_payload.get("report") or {}
+                steps.append(
+                    {
+                        "step": f"ingest_{ds_name}",
+                        "ok": job_payload.get("status") == "done",
+                        "rows": rep.get("rows", 0),
+                        "sessions": rep.get("sessions", 0),
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("daily routine %s refresh skipped: %s", ds_name, exc)
+                steps.append({"step": f"ingest_{ds_name}", "ok": False, "error": str(exc)})
 
     if run_market_pick:
         try:
@@ -177,6 +201,7 @@ def run_batch_daily_close_routine(
     run_ids: list[str] | None = None,
     as_of: dt.date | str | None = None,
     run_market_pick: bool = False,
+    refresh_microstructure: bool = False,
     settle_paper_book: bool = True,
     refresh_report: bool = False,
     runs_root: Path | None = None,
@@ -198,6 +223,7 @@ def run_batch_daily_close_routine(
                 as_of=as_of,
                 run_id=rid,
                 run_market_pick=(run_market_pick and idx == 0),
+                refresh_microstructure=(refresh_microstructure and idx == 0),
                 settle_paper_book=settle_paper_book,
                 refresh_report=refresh_report,
                 preserve_active=True,
@@ -229,10 +255,13 @@ def render_daily_digest(
     conv = config.conviction or {}
     plan = config.trade_plan or {}
     breadth = conv.get("breadth") or {}
+    pool_micro = conv.get("pool_microstructure") or {}
 
     lines: list[str] = [f"### 📅 {as_of} 盘后复盘与次日交易计划"]
     if breadth.get("summary"):
         lines.append(f"- **市场温度计**：{breadth['summary']}")
+    if pool_micro.get("summary"):
+        lines.append(f"- **全池风向与二波哨兵**：{pool_micro['summary']}")
     if conv.get("headline"):
         lines.append(f"- **共振漏斗结论**：{conv['headline']}")
     if plan.get("summary_note"):
@@ -245,9 +274,16 @@ def render_daily_digest(
             lines.append(f"- **{row['symbol']}**（{row['title']}）：{row['broker_tip']}")
 
     entries = [r for r in (plan.get("entry_plans") or []) if r.get("action") == "buy_focus"]
+    watches = [r for r in (plan.get("entry_plans") or []) if r.get("action") == "climate_wait_watch"]
     if entries:
         lines.append("\n#### 2. 次日高胜率焦点新开仓计划")
         for row in entries:
+            lines.append(
+                f"- **{row['symbol']}**（{row.get('stars', 0):.1f}★）：{row['broker_tip']}"
+            )
+    elif watches:
+        lines.append("\n#### 2. 次日气候禁开纪律 · 右侧观察锚（严禁新挂买单）")
+        for row in watches:
             lines.append(
                 f"- **{row['symbol']}**（{row.get('stars', 0):.1f}★）：{row['broker_tip']}"
             )
@@ -268,6 +304,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--run-id", default="", help="Specific strategy run_id (default: active board)")
     parser.add_argument("--all", action="store_true", help="Scan and review all usable strategy runs")
     parser.add_argument("--with-market-pick", action="store_true", help="Also run Market Pick scan")
+    parser.add_argument(
+        "--with-microstructure",
+        action="store_true",
+        help="Incrementally refresh market_breadth and dragon_tiger lake datasets first",
+    )
     parser.add_argument("--no-paper-book", action="store_true", help="Skip paper-book settlement")
     args = parser.parse_args(argv)
 
@@ -275,6 +316,7 @@ def main(argv: list[str] | None = None) -> int:
         result = run_batch_daily_close_routine(
             as_of=args.date or None,
             run_market_pick=args.with_market_pick,
+            refresh_microstructure=args.with_microstructure,
             settle_paper_book=not args.no_paper_book,
         )
     else:
@@ -282,6 +324,7 @@ def main(argv: list[str] | None = None) -> int:
             as_of=args.date or None,
             run_id=args.run_id or None,
             run_market_pick=args.with_market_pick,
+            refresh_microstructure=args.with_microstructure,
             settle_paper_book=not args.no_paper_book,
         )
     sys.stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")

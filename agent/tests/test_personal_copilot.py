@@ -573,4 +573,242 @@ def test_daily_close_targeted_run_preserves_active_board_and_batch_helper(
     assert batch["failed"] == 1
 
 
+def test_bear_climate_blocks_virtual_hold_from_becoming_new_buy_focus_and_builds_pool_ambush(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fixes 600862.SH bear-market penetration + verifies full-pool vanguards & 25d second-wave ambush."""
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setenv("DATA_LAKE_ROOT", str(tmp_path / "lake"))
+
+    from src.data.dragon_tiger import save_dragon_tiger
+    from src.data.hot_rank import build_hot_rank_frame, save_hot_rank
+    from src.data.registry import spec
+    from src.process.models import Decision
+
+    idx = pd.bdate_range("2026-11-02", periods=35)
+    as_of = idx[-1].date().isoformat()  # 2026-12-18
+
+    def _df_with_vol(closes: list[float], vols: list[float]) -> pd.DataFrame:
+        arr = np.asarray(closes, dtype=float)
+        return pd.DataFrame(
+            {
+                "open": arr * 0.996,
+                "high": arr * 1.012,
+                "low": arr * 0.988,
+                "close": arr,
+                "volume": np.asarray(vols, dtype=float),
+            },
+            index=idx,
+        )
+
+    # Quiet virtual holding 600862.SH: gentle uptrend, shrinking volume on last bar
+    quiet_c = [24.0 + 0.08 * i for i in range(34)] + [26.6]
+    quiet_v = [200_000.0] * 34 + [90_000.0]
+
+    # 300666.SZ: Institutional accumulation 8 sessions ago, now cooled on shrinking volume near MA20 -> ready_ambush!
+    amb_c = [50.0 + 0.15 * i for i in range(27)] + [56.5, 56.0, 55.4, 54.8, 54.5, 54.3, 54.4, 54.5]
+    amb_v = [300_000.0] * 26 + [900_000.0] + [260_000.0, 220_000.0, 190_000.0, 170_000.0, 150_000.0, 140_000.0, 130_000.0, 120_000.0]
+
+    # 000158.SZ: High-flyer Lhasa retail takeover yesterday -> retreat vanguard!
+    ret_c = [15.0] * 30 + [16.5, 18.15, 19.97, 18.0, 16.2]
+    ret_v = [400_000.0] * 30 + [1_500_000.0] * 5
+
+    # 600410.SH: Had earlier inst_accumulation, but later retail_takeover -> invalidated from ambush_queue!
+    inv_c = [12.0 + 0.05 * i for i in range(35)]
+    inv_v = [250_000.0] * 35
+
+    data_map = {
+        "600862.SH": _df_with_vol(quiet_c, quiet_v),
+        "300666.SZ": _df_with_vol(amb_c, amb_v),
+        "000158.SZ": _df_with_vol(ret_c, ret_v),
+        "600410.SH": _df_with_vol(inv_c, inv_v),
+    }
+
+    anc_date = idx[-9].date().isoformat()
+    ret_date = idx[-2].date().isoformat()
+    def _dt_row(**overrides: object) -> dict[str, object]:
+        base: dict[str, object] = {col: 0.0 for col in spec("dragon_tiger").column_names}
+        base.update(
+            {
+                "symbol": "",
+                "date": anc_date,
+                "name": "",
+                "reason": "涨幅偏离",
+                "is_three_day_board": False,
+                "seat_count": 10,
+                "inst_seat_count": 0,
+                "lhasa_buy_seat_count": 0,
+                "top_buy_seat": "机构专用",
+                "top_sell_seat": "普通营业部",
+                "seat_structure": "inst_accumulation",
+                "source": "eastmoney",
+                "vintage": pd.Timestamp("2026-12-18"),
+            }
+        )
+        base.update(overrides)
+        return base
+
+    dt_rows = pd.DataFrame(
+        [
+            _dt_row(
+                symbol="300666.SZ",
+                date=anc_date,
+                name="江丰电子",
+                close=56.5,
+                pct_chg=11.2,
+                billboard_buy=2.6e8,
+                billboard_sell=0.7e8,
+                billboard_net=1.9e8,
+                inst_buy=2.1e8,
+                inst_sell=0.2e8,
+                inst_net=1.9e8,
+                inst_seat_count=3,
+                seat_structure="inst_accumulation",
+            ),
+            _dt_row(
+                symbol="000158.SZ",
+                date=ret_date,
+                name="常山北明",
+                close=18.0,
+                pct_chg=-9.86,
+                billboard_buy=3.0e8,
+                billboard_sell=6.2e8,
+                billboard_net=-3.2e8,
+                inst_sell=1.2e8,
+                inst_net=-1.2e8,
+                lhasa_buy=2.1e8,
+                lhasa_sell=0.8e8,
+                lhasa_net=1.3e8,
+                lhasa_buy_ratio=0.70,
+                lhasa_buy_seat_count=4,
+                seat_structure="retail_takeover",
+            ),
+            _dt_row(
+                symbol="600410.SH",
+                date=anc_date,
+                name="华胜天成",
+                close=13.0,
+                pct_chg=10.0,
+                billboard_net=0.8e8,
+                inst_net=0.8e8,
+                seat_structure="inst_accumulation",
+            ),
+            _dt_row(
+                symbol="600410.SH",
+                date=ret_date,
+                name="华胜天成",
+                close=13.5,
+                pct_chg=-8.5,
+                billboard_net=-2.5e8,
+                inst_net=-0.9e8,
+                lhasa_buy_ratio=0.73,
+                seat_structure="retail_takeover",
+            ),
+        ]
+    )
+    save_dragon_tiger(dt_rows)
+    save_hot_rank(
+        build_hot_rank_frame(
+            [{"symbol": "000158.SZ", "rank": 2, "name": "常山北明", "pct_chg": -9.86}],
+            trade_date=as_of,
+        )
+    )
+
+    cfg = MonitorConfig(
+        strategy=StrategyRef(type="run_dir", run_id="run_bear_test"),
+        holdings=[HoldingRow(symbol="600862.SH", weight=0.10, action="hold", price=26.6)],
+        suggestions=[
+            MonitorSuggestion(
+                symbol="600862.SH",
+                action="hold",
+                position="long",
+                reason="virtual_hold",
+                as_of=as_of,
+                price=26.6,
+                tradable=True,
+            )
+        ],
+        decision=Decision.from_dict(
+            {
+                "stance": "half",
+                "gross_cap": 0.5,
+                "overlays_raw": {"market_regime": "bear", "horizons": {"long": "bear"}},
+            }
+        ),
+        validation_gate={"passed": True, "reasons": []},
+        tradable=True,
+    )
+
+    conv = build_conviction_summary(
+        cfg,
+        as_of=as_of,
+        data_map=data_map,
+        sector_ranks={"600862.SH": ("航天航空", 3, 80)},
+        max_focus=3,
+    )
+    assert conv.stance == "defensive"
+    assert conv.climate_veto == "market_bear"
+    item_862 = next(x for x in conv.items if x.symbol == "600862.SH")
+    assert item_862.micro_baseline is not None
+    assert "近15日无龙虎榜" in item_862.micro_baseline
+    assert "距异动线" in item_862.micro_baseline
+
+    # Check pool_microstructure radar!
+    pm = conv.pool_microstructure
+    assert pm is not None
+    assert pm["pool_mood"] == "retreating"
+    assert pm["retreat_count_10d"] == 2
+    vg_syms = {v["symbol"]: v for v in pm["vanguards"]}
+    assert vg_syms["000158.SZ"]["role"] == "retreat"
+    assert vg_syms["000158.SZ"]["hot_rank"] == 2
+
+    # 300666.SZ is ready_ambush, while 600410.SH was invalidated by subsequent retail_takeover!
+    amb_syms = {a["symbol"]: a for a in pm["ambush_queue"]}
+    assert "300666.SZ" in amb_syms
+    assert amb_syms["300666.SZ"]["stage"] == "ready_ambush"
+    assert "600410.SH" not in amb_syms
+
+    # Empty real account -> MUST NOT emit buy_focus during climate_veto! Emits climate_wait_watch (0 shares).
+    empty_book = MyPortfolio(total_capital=200_000.0, max_positions=3, positions=[])
+    plan_empty = build_trade_plan(
+        cfg,
+        as_of=as_of,
+        exec_session="2026-12-21",
+        conviction=conv,
+        portfolio=empty_book,
+        data_map=data_map,
+    )
+    assert len(plan_empty.entry_plans) == 1
+    assert plan_empty.entry_plans[0].symbol == "600862.SH"
+    assert plan_empty.entry_plans[0].action == "climate_wait_watch"
+    assert plan_empty.entry_plans[0].planned_shares == 0
+    assert "大盘气候偏空否决新开仓" in plan_empty.summary_note
+
+    # Advisory also agrees 100%: wait_skip, zero-share watch discipline
+    cfg.conviction = conv.to_dict()
+    cfg.trade_plan = plan_empty.to_dict()
+    adv = generate_symbol_advisory(cfg, "600862.SH", as_of=as_of, use_llm=False, portfolio=empty_book)
+    assert adv.verdict == "wait_skip"
+    assert "气候禁开" in adv.verdict_label
+
+    # Already held in real account -> managed normally via hold_keep
+    held_book = MyPortfolio(
+        total_capital=200_000.0,
+        max_positions=3,
+        positions=[RealPosition(symbol="600862.SH", shares=1000, cost_price=25.5, buy_date="2026-12-10")],
+    )
+    plan_held = build_trade_plan(
+        cfg,
+        as_of=as_of,
+        exec_session="2026-12-21",
+        conviction=conv,
+        portfolio=held_book,
+        data_map=data_map,
+    )
+    assert len(plan_held.entry_plans) == 0
+    assert len(plan_held.position_actions) == 1
+    assert plan_held.position_actions[0].action == "hold_keep"
+
+
+
 

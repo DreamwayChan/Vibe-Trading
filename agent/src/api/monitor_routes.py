@@ -5,6 +5,7 @@ Mounted by ``agent/api_server.py`` via ``register_monitor_routes(app)``.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any, Dict, List, Literal, Optional
 
@@ -417,6 +418,7 @@ class DailyCloseRequest(BaseModel):
     refresh_report: bool = False
     preserve_active: bool = False
     with_market_pick: bool = False
+    with_microstructure: bool = False
     settle_paper_book: bool = True
 
 
@@ -645,20 +647,26 @@ def register_monitor_routes(
 
     @app.get("/monitor", response_model=MonitorResponse, dependencies=[Depends(require_auth)])
     async def get_monitor() -> MonitorResponse:
-        config = _sync_board_trade_plan(load_monitor(), fetch_live=False)
-        return _to_response(config)
+        def _get_sync() -> MonitorResponse:
+            config = _sync_board_trade_plan(load_monitor(), fetch_live=False)
+            return _to_response(config)
+
+        return await asyncio.to_thread(_get_sync)
 
     @app.put("/monitor", response_model=MonitorResponse, dependencies=[Depends(require_auth)])
     async def put_monitor(body: UpdateMonitorRequest) -> MonitorResponse:
-        config = load_monitor()
-        try:
+        def _put_sync() -> MonitorResponse:
+            config = load_monitor()
             config = _apply_update(config, body)
+            config = _sync_board_trade_plan(config, fetch_live=False)
+            save_monitor(config)
+            _sync_scheduled_job(config)
+            return _to_response(config)
+
+        try:
+            return await asyncio.to_thread(_put_sync)
         except MonitorScanError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        config = _sync_board_trade_plan(config, fetch_live=False)
-        save_monitor(config)
-        _sync_scheduled_job(config)
-        return _to_response(config)
 
     @app.post(
         "/monitor/scan",
@@ -668,21 +676,24 @@ def register_monitor_routes(
     async def post_monitor_scan(
         body: ScanMonitorRequest = ScanMonitorRequest(),
     ) -> MonitorResponse:
-        config = load_monitor()
-        try:
+        def _scan_sync() -> MonitorResponse:
+            config = load_monitor()
             validate_strategy_ref(config.strategy)
             config = run_monitor_scan(
                 config,
                 refresh_report=bool(body.refresh_report),
                 strategy_store=_strategy_store(),
             )
+            save_monitor(config)
+            return _to_response(config)
+
+        try:
+            return await asyncio.to_thread(_scan_sync)
         except MonitorScanError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:  # noqa: BLE001
             logger.exception("monitor scan failed")
             raise HTTPException(status_code=500, detail=f"monitor scan failed: {exc}") from exc
-        save_monitor(config)
-        return _to_response(config)
 
     @app.post(
         "/monitor/signal",
@@ -837,8 +848,8 @@ def register_monitor_routes(
         prior holdings baseline, so the fresh scan treats every current name
         as ``enter``.
         """
-        config = load_monitor()
-        try:
+        def _reset_sync() -> MonitorResponse:
+            config = load_monitor()
             validate_strategy_ref(config.strategy)
             history_key = _history_key_for_config(config)
             if not is_safe_history_key(history_key):
@@ -848,6 +859,11 @@ def register_monitor_routes(
             save_monitor(config)
             # Rebuild today's book with an empty prior — new holdings timeline.
             config = run_monitor_scan(config, strategy_store=_strategy_store())
+            save_monitor(config)
+            return _to_response(config)
+
+        try:
+            return await asyncio.to_thread(_reset_sync)
         except MonitorScanError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except HTTPException:
@@ -855,8 +871,6 @@ def register_monitor_routes(
         except Exception as exc:  # noqa: BLE001
             logger.exception("monitor reset failed")
             raise HTTPException(status_code=500, detail=f"monitor reset failed: {exc}") from exc
-        save_monitor(config)
-        return _to_response(config)
 
     @app.post(
         "/monitor/forecast",
@@ -871,10 +885,13 @@ def register_monitor_routes(
         Statistical analog overlay — not a point-price model and not persisted
         into scan history.
         """
-        config = load_monitor()
-        try:
+        def _forecast_sync() -> dict:
+            config = load_monitor()
             validate_strategy_ref(config.strategy)
-            report = run_monitor_forecast(config, as_of=body.as_of)
+            return run_monitor_forecast(config, as_of=body.as_of)
+
+        try:
+            report = await asyncio.to_thread(_forecast_sync)
         except MonitorScanError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:  # noqa: BLE001
@@ -1018,16 +1035,19 @@ def register_monitor_routes(
         """Save real-account capital/holdings and instantly recompute the board's trade plan."""
         from src.monitor.my_portfolio import MyPortfolio, save_my_portfolio
 
-        portfolio = save_my_portfolio(MyPortfolio.from_dict(body.model_dump()))
-        config = _sync_board_trade_plan(load_monitor(), portfolio=portfolio, fetch_live=False)
-        try:
-            save_monitor(config)
-        except Exception as exc:  # noqa: BLE001 — portfolio save still succeeded
-            logger.warning("trade_plan save on portfolio update skipped: %s", exc)
-        return {
-            "portfolio": portfolio.to_dict(),
-            "board": _to_response(config).model_dump(),
-        }
+        def _put_portfolio_sync() -> Dict[str, Any]:
+            portfolio = save_my_portfolio(MyPortfolio.from_dict(body.model_dump()))
+            config = _sync_board_trade_plan(load_monitor(), portfolio=portfolio, fetch_live=False)
+            try:
+                save_monitor(config)
+            except Exception as exc:  # noqa: BLE001 — portfolio save still succeeded
+                logger.warning("trade_plan save on portfolio update skipped: %s", exc)
+            return {
+                "portfolio": portfolio.to_dict(),
+                "board": _to_response(config).model_dump(),
+            }
+
+        return await asyncio.to_thread(_put_portfolio_sync)
 
     @app.post(
         "/monitor/my-portfolio/refresh",
@@ -1037,16 +1057,19 @@ def register_monitor_routes(
         """Fetch realtime quotes + lake OHLCV for real positions and update trade_plan."""
         from src.monitor.my_portfolio import load_my_portfolio
 
-        portfolio = load_my_portfolio()
-        config = _sync_board_trade_plan(load_monitor(), portfolio=portfolio, fetch_live=True)
-        try:
-            save_monitor(config)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("trade_plan save on portfolio refresh skipped: %s", exc)
-        return {
-            "portfolio": portfolio.to_dict(),
-            "board": _to_response(config).model_dump(),
-        }
+        def _refresh_portfolio_sync() -> Dict[str, Any]:
+            portfolio = load_my_portfolio()
+            config = _sync_board_trade_plan(load_monitor(), portfolio=portfolio, fetch_live=True)
+            try:
+                save_monitor(config)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("trade_plan save on portfolio refresh skipped: %s", exc)
+            return {
+                "portfolio": portfolio.to_dict(),
+                "board": _to_response(config).model_dump(),
+            }
+
+        return await asyncio.to_thread(_refresh_portfolio_sync)
 
     @app.post(
         "/monitor/advisory",
@@ -1059,14 +1082,18 @@ def register_monitor_routes(
         symbol = str(body.symbol or "").strip()
         if not symbol:
             raise HTTPException(status_code=400, detail="symbol is required")
-        config = _sync_board_trade_plan(load_monitor(), fetch_live=False)
-        report = generate_symbol_advisory(
-            config,
-            symbol,
-            user_note=body.user_note,
-            use_llm=body.use_llm,
-        )
-        return report.to_dict()
+
+        def _advisory_sync() -> Dict[str, Any]:
+            config = _sync_board_trade_plan(load_monitor(), fetch_live=False)
+            report = generate_symbol_advisory(
+                config,
+                symbol,
+                user_note=body.user_note,
+                use_llm=body.use_llm,
+            )
+            return report.to_dict()
+
+        return await asyncio.to_thread(_advisory_sync)
 
     @app.post(
         "/monitor/daily-close",
@@ -1079,16 +1106,38 @@ def register_monitor_routes(
         from src.daily_routine import run_daily_close_routine
 
         target_run_id = (body.run_id or "").strip() or None
-        try:
+
+        def _daily_close_sync() -> Dict[str, Any]:
             result = run_daily_close_routine(
                 as_of=body.as_of,
                 run_id=target_run_id,
                 run_market_pick=body.with_market_pick,
+                refresh_microstructure=bool(body.with_microstructure),
                 settle_paper_book=body.settle_paper_book,
                 refresh_report=bool(body.refresh_report),
                 preserve_active=bool(body.preserve_active),
                 strategy_store=_strategy_store(),
             )
+            active_board = _sync_board_trade_plan(load_monitor(), fetch_live=False)
+            if active_board.strategy.run_id or active_board.strategy.shadow_id:
+                try:
+                    save_board(board_id_for_strategy(active_board.strategy), active_board)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("active board trade_plan sync save skipped: %s", exc)
+
+            scanned_board = active_board
+            if target_run_id and (active_board.strategy.run_id or "").strip() != target_run_id:
+                scanned_board = load_board_for_strategy(
+                    StrategyRef(type="run_dir", run_id=target_run_id)
+                )
+            return {
+                "routine": result,
+                "board": _to_response(active_board).model_dump(),
+                "scanned_board": _to_response(scanned_board).model_dump(),
+            }
+
+        try:
+            return await asyncio.to_thread(_daily_close_sync)
         except MonitorScanError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except ValueError as exc:
@@ -1096,22 +1145,4 @@ def register_monitor_routes(
         except Exception as exc:  # noqa: BLE001
             logger.exception("daily-close routine failed")
             raise HTTPException(status_code=500, detail=f"daily-close failed: {exc}") from exc
-
-        active_board = _sync_board_trade_plan(load_monitor(), fetch_live=False)
-        if active_board.strategy.run_id or active_board.strategy.shadow_id:
-            try:
-                save_board(board_id_for_strategy(active_board.strategy), active_board)
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("active board trade_plan sync save skipped: %s", exc)
-
-        scanned_board = active_board
-        if target_run_id and (active_board.strategy.run_id or "").strip() != target_run_id:
-            scanned_board = load_board_for_strategy(
-                StrategyRef(type="run_dir", run_id=target_run_id)
-            )
-        return {
-            "routine": result,
-            "board": _to_response(active_board).model_dump(),
-            "scanned_board": _to_response(scanned_board).model_dump(),
-        }
 

@@ -10,7 +10,7 @@ from typing import Any
 
 from src.agent.tools import BaseTool
 
-_VALID_ACTIONS = ("wind", "cards")
+_VALID_ACTIONS = ("wind", "cards", "leaders")
 
 
 def _error(message: str) -> str:
@@ -20,15 +20,16 @@ def _error(message: str) -> str:
 class SectorWindTool(BaseTool):
     name = "sector_wind"
     description = (
-        "A-share sector 'wind' (market tailwind) research, long-only and T+1. "
-        "action='wind': per catalog sector, the wind state (dormant/launch/main/"
-        "divergence/fade), score, and whether the score predicted T+1-executable "
-        "excess return vs CSI 300. action='cards': for sectors whose wind is "
-        "actionable and validated, screen library factors in-sector (out-of-sample, "
-        "shrunk IC, limit-up-open excluded) and return factor cards with applies/"
-        "retire conditions. Research only: every row has tradable false "
-        "(uncausal_scan) and cannot enter the tradable pool. No orders. "
-        'Example: {"action": "cards", "keys": ["robot"]}.'
+        "A-share sector 'wind' (market tailwind) & spatial-leader spillover research, "
+        "long-only and T+1. action='wind': per catalog sector, the wind state "
+        "(dormant/launch/main/divergence/fade), score, spatial-leader anchor "
+        "(max_streak, anchor_state, leader_nuclear), watch-only leaders, capacity "
+        "core_army candidates, and T+1 predictiveness validation. action='leaders': "
+        "focused 'watch spatial leader, trade capacity core army' table ranked by "
+        "validated spillover edge & board height. action='cards': wind-gated in-sector "
+        "factor cards. Research only: every row has tradable false (uncausal_scan) "
+        "and cannot enter the tradable pool. No orders. "
+        'Example: {"action": "leaders", "keys": ["robot", "compute"]}.'
     )
     parameters = {
         "type": "object",
@@ -74,6 +75,8 @@ class SectorWindTool(BaseTool):
 
             if action == "wind":
                 data: Any = wind_scan.run_wind_scan(keys, horizon=horizon)
+            elif action == "leaders":
+                data = wind_scan.run_leader_core_scan(keys, horizon=horizon)
             else:
                 data = wind_scan.run_wind_cards(keys, horizon=horizon)
         except Exception as exc:  # noqa: BLE001 — tool must return an envelope

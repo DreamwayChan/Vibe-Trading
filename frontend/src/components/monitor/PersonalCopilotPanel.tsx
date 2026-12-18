@@ -20,6 +20,7 @@ import {
   type AdvisoryJournalDraft,
   type MonitorAdvisoryReport,
   type MonitorBoard,
+  type MonitorConvictionItem,
   type MonitorConvictionSummary,
   type MonitorTradePlanSheet,
   type MyPortfolio,
@@ -70,6 +71,39 @@ function breadthLabel(state: string | undefined): string {
   return "结构分化期";
 }
 
+function cyclePhaseLabel(phase: string | undefined): string | null {
+  if (!phase || phase === "neutral") return null;
+  const map: Record<string, string> = {
+    freezing: "周期·冰点筑底",
+    warming: "周期·试错回暖",
+    climax: "周期·主升共振",
+    divergence: "周期·高位分歧",
+    ebbing: "周期·退潮亏钱",
+  };
+  return map[phase] || null;
+}
+
+function huddleStateLabel(state: string | undefined): { text: string; cls: string } | null {
+  if (!state || state === "neutral") return null;
+  if (state === "huddle_active") {
+    return { text: "主线强抱团", cls: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300" };
+  }
+  if (state === "bear_huddle") {
+    return { text: "弱市防守抱团", cls: "bg-sky-500/15 text-sky-700 dark:text-sky-300" };
+  }
+  if (state === "scattered") {
+    return { text: "散乱电风扇轮动", cls: "bg-amber-500/15 text-amber-700 dark:text-amber-300" };
+  }
+  if (state === "huddle_collapse") {
+    return { text: "抱团瓦解退潮", cls: "bg-rose-500/15 text-rose-700 dark:text-rose-400 font-semibold" };
+  }
+  return null;
+}
+
+function isMicrostructureTag(text: string): boolean {
+  return /龙虎榜|重点监管|严重异动|异动|人气|爆量|退潮|拉萨/.test(text);
+}
+
 function planBadgeClass(action: string): string {
   if (action === "stop_exit") {
     return "bg-rose-500/15 text-rose-700 dark:text-rose-400 font-semibold";
@@ -86,7 +120,43 @@ function planBadgeClass(action: string): string {
   if (action === "hold_external") {
     return "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300";
   }
+  if (action === "climate_wait_watch") {
+    return "border border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-300 font-semibold";
+  }
   return "bg-muted text-muted-foreground";
+}
+
+function poolMoodChip(mood: string | undefined): { text: string; cls: string } {
+  if (mood === "igniting") {
+    return {
+      text: "池内主力点火偏强",
+      cls: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
+    };
+  }
+  if (mood === "retreating") {
+    return {
+      text: "高位风向标退潮预警",
+      cls: "bg-rose-500/15 text-rose-700 dark:text-rose-400 font-semibold",
+    };
+  }
+  if (mood === "balanced") {
+    return {
+      text: "池内多空分歧轮动",
+      cls: "bg-amber-500/15 text-amber-700 dark:text-amber-300",
+    };
+  }
+  return {
+    text: "池内筹码平静",
+    cls: "bg-muted text-muted-foreground",
+  };
+}
+
+function fmtYiWan(rmb: number | null | undefined): string {
+  if (rmb == null || Number.isNaN(rmb)) return "—";
+  const sign = rmb > 0 ? "+" : "";
+  const abs = Math.abs(rmb);
+  if (abs >= 1e8) return `${sign}${(rmb / 1e8).toFixed(2)}亿`;
+  return `${sign}${(rmb / 1e4).toFixed(0)}万`;
 }
 
 function verdictBadgeClass(verdict: string): string {
@@ -294,7 +364,10 @@ export function PersonalCopilotPanel({
     setRunningRoutine(true);
     setPanelError(null);
     try {
-      const res = await api.runMonitorDailyClose({ settle_paper_book: true });
+      const res = await api.runMonitorDailyClose({
+        settle_paper_book: true,
+        with_microstructure: true,
+      });
       onBoardUpdated(res.board);
       setRoutineDigest(res.routine.digest_markdown || null);
     } catch (e) {
@@ -323,8 +396,20 @@ export function PersonalCopilotPanel({
   };
 
   const breadth = conviction?.breadth;
+  const poolMicro = conviction?.pool_microstructure;
+  const cycleText = cyclePhaseLabel(breadth?.cycle_phase);
+  const huddleChip = huddleStateLabel(breadth?.huddle_state);
+  const convBySymbol = new Map<string, MonitorConvictionItem>(
+    (conviction?.items || []).map((it) => [it.symbol, it]),
+  );
+  const vetoedItems = (conviction?.items || []).filter((it) => it.vetoed);
+  const boostedItems = (conviction?.items || []).filter(
+    (it) => !it.vetoed && (it.evidence || []).some(isMicrostructureTag),
+  );
   const posActions = tradePlan?.position_actions || [];
   const entryPlans = tradePlan?.entry_plans || [];
+  const allClimateWatch =
+    entryPlans.length > 0 && entryPlans.every((r) => r.action === "climate_wait_watch");
   const heldCount = portfolio?.positions?.length ?? tradePlan?.held_count ?? 0;
   const maxPos = portfolio?.max_positions ?? tradePlan?.max_positions ?? 3;
 
@@ -349,6 +434,31 @@ export function PersonalCopilotPanel({
                 )}
               >
                 {breadthLabel(breadth.state)}
+              </span>
+            )}
+            {cycleText && (
+              <span className="inline-flex items-center rounded border border-primary/30 bg-primary/10 px-2 py-0.5 text-xs font-medium text-primary">
+                {cycleText}
+              </span>
+            )}
+            {huddleChip && (
+              <span
+                className={cn(
+                  "inline-flex items-center rounded px-2 py-0.5 text-xs font-medium",
+                  huddleChip.cls,
+                )}
+              >
+                {huddleChip.text}
+              </span>
+            )}
+            {breadth?.max_streak != null && breadth.max_streak > 0 && (
+              <span className="inline-flex items-center rounded bg-muted px-2 py-0.5 text-xs font-mono text-foreground/80">
+                空间最高 {breadth.max_streak} 连板
+              </span>
+            )}
+            {breadth?.crowding_pctl_60d != null && (
+              <span className="inline-flex items-center rounded bg-muted px-2 py-0.5 text-xs font-mono text-muted-foreground">
+                抱团分位 {(breadth.crowding_pctl_60d * 100).toFixed(0)}%
               </span>
             )}
             <span className="inline-flex items-center rounded bg-muted px-2 py-0.5 text-xs font-mono text-muted-foreground">
@@ -689,6 +799,199 @@ export function PersonalCopilotPanel({
         </div>
       )}
 
+      {/* Full-Pool Wind Sentinel & 25-Day Institutional Second-Wave Ambush Radar */}
+      {poolMicro &&
+        ((poolMicro.vanguards && poolMicro.vanguards.length > 0) ||
+          (poolMicro.ambush_queue && poolMicro.ambush_queue.length > 0) ||
+          (poolMicro.hot_pool_hits && poolMicro.hot_pool_hits.length > 0)) && (
+          <div
+            data-testid="pool-microstructure-radar"
+            className="rounded-md border bg-muted/15 p-3 flex flex-col gap-2.5 text-xs"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-foreground/90">
+                  全池风向哨兵与龙虎榜二波“回头望月”雷达
+                </span>
+                <span
+                  className={cn(
+                    "inline-flex items-center rounded px-2 py-0.5 text-xs font-medium",
+                    poolMoodChip(poolMicro.pool_mood).cls,
+                  )}
+                >
+                  {poolMoodChip(poolMicro.pool_mood).text}
+                </span>
+              </div>
+              <span className="text-[11px] text-muted-foreground">{poolMicro.summary}</span>
+            </div>
+
+            {poolMicro.vanguards && poolMicro.vanguards.length > 0 && (
+              <div className="flex flex-col gap-1.5">
+                {poolMicro.vanguards.some((v) => v.role === "ignition") && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-emerald-700 dark:text-emerald-400 font-medium">
+                      点火风向标：
+                    </span>
+                    {poolMicro.vanguards
+                      .filter((v) => v.role === "ignition")
+                      .slice(0, 4)
+                      .map((v) => (
+                        <span
+                          key={`vg-ig-${v.symbol}-${v.date}`}
+                          className="inline-flex items-center gap-1 rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-emerald-800 dark:text-emerald-300"
+                        >
+                          <span className="font-mono font-semibold">{v.symbol}</span>
+                          {v.name && <span>{v.name}</span>}
+                          {v.hot_rank != null && (
+                            <span className="rounded bg-emerald-500/20 px-1 text-[10px]">
+                              人气#{v.hot_rank}
+                            </span>
+                          )}
+                          <span>
+                            {v.date.slice(5)} {v.seat_label}{" "}
+                            {fmtYiWan(
+                              v.seat_structure === "inst_accumulation"
+                                ? v.inst_net
+                                : v.billboard_net,
+                            )}
+                          </span>
+                        </span>
+                      ))}
+                  </div>
+                )}
+
+                {poolMicro.vanguards.some((v) => v.role === "retreat") && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-rose-700 dark:text-rose-400 font-medium">
+                      高位派发/核按钮哨兵：
+                    </span>
+                    {poolMicro.vanguards
+                      .filter((v) => v.role === "retreat")
+                      .slice(0, 4)
+                      .map((v) => (
+                        <span
+                          key={`vg-rt-${v.symbol}-${v.date}`}
+                          className="inline-flex items-center gap-1 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-rose-800 dark:text-rose-300"
+                        >
+                          <span className="font-mono font-semibold">{v.symbol}</span>
+                          {v.name && <span>{v.name}</span>}
+                          {v.hot_rank != null && (
+                            <span className="rounded bg-rose-500/20 px-1 text-[10px]">
+                              人气#{v.hot_rank}
+                            </span>
+                          )}
+                          <span>
+                            {v.date.slice(5)} {v.seat_label} {fmtYiWan(v.billboard_net)}
+                          </span>
+                        </span>
+                      ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {poolMicro.ambush_queue && poolMicro.ambush_queue.length > 0 && (
+              <div className="flex flex-col gap-1.5 border-t border-border/60 pt-2">
+                <span className="font-medium text-foreground/85">
+                  近25日机构/主力底仓“回头望月”二波伏击追踪（等缩量回踩均线再击球）：
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {poolMicro.ambush_queue.map((amb) => {
+                    const isReady = amb.stage === "ready_ambush";
+                    const isCooling = amb.stage === "cooling";
+                    return (
+                      <span
+                        key={`amb-${amb.symbol}`}
+                        className={cn(
+                          "inline-flex flex-wrap items-center gap-1.5 rounded border px-2 py-1",
+                          isReady
+                            ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-900 dark:text-emerald-200"
+                            : isCooling
+                              ? "border-sky-500/30 bg-sky-500/10 text-sky-900 dark:text-sky-200"
+                              : "border-border bg-background text-muted-foreground",
+                        )}
+                      >
+                        <span className="font-mono font-semibold">{amb.symbol}</span>
+                        {amb.name && <span className="font-medium">{amb.name}</span>}
+                        <span
+                          className={cn(
+                            "rounded px-1.5 py-0.2 text-[10px] font-semibold",
+                            isReady
+                              ? "bg-emerald-500/20 text-emerald-800 dark:text-emerald-300"
+                              : isCooling
+                                ? "bg-sky-500/20 text-sky-800 dark:text-sky-300"
+                                : "bg-muted text-muted-foreground",
+                          )}
+                        >
+                          {amb.stage_label}
+                        </span>
+                        <span className="text-[11px] opacity-90">
+                          {amb.anchor_date.slice(5)}
+                          {amb.seat_structure === "inst_accumulation"
+                            ? ` 机构${fmtYiWan(amb.inst_net)}`
+                            : ` 主买${fmtYiWan(amb.billboard_net)}`}
+                          {" · "}休整{amb.days_since}日
+                          {amb.vol_ratio != null ? ` · 量比${amb.vol_ratio.toFixed(2)}x` : ""}
+                          {amb.bias_ma20 != null
+                            ? ` · MA20 ${fmtPct(amb.bias_ma20, true)}`
+                            : ""}
+                        </span>
+                      </span>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+      {/* 4-Pillar Microstructure Radar: Institutional Lock-up Bonuses & Vetoed Landmines */}
+      {(boostedItems.length > 0 || vetoedItems.length > 0) && (
+        <div
+          data-testid="microstructure-radar-strip"
+          className="rounded-md border bg-muted/15 p-3 flex flex-col gap-2 text-xs"
+        >
+          <div className="font-semibold text-foreground/90">
+            四维微观博弈透视（龙虎榜席位 · 重点监管 · 散户热度排雷）
+          </div>
+          {boostedItems.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-emerald-700 dark:text-emerald-400 font-medium">
+                主力筹码正向共振：
+              </span>
+              {boostedItems.map((it) => {
+                const tags = it.evidence.filter(isMicrostructureTag);
+                return (
+                  <span
+                    key={`boost-${it.symbol}`}
+                    className="inline-flex items-center gap-1 rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-emerald-800 dark:text-emerald-300"
+                  >
+                    <span className="font-mono font-semibold">{it.symbol}</span>
+                    <span>{tags[0]}</span>
+                  </span>
+                );
+              })}
+            </div>
+          )}
+          {vetoedItems.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-rose-700 dark:text-rose-400 font-medium">
+                护栏已自动排雷拦截 ({vetoedItems.length})：
+              </span>
+              {vetoedItems.slice(0, 6).map((it) => (
+                <span
+                  key={`veto-${it.symbol}`}
+                  className="inline-flex items-center gap-1 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-rose-800 dark:text-rose-300"
+                >
+                  <span className="font-mono font-semibold">{it.symbol}</span>
+                  <span>{it.veto_reasons.join(" / ")}</span>
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Next-Session Actionable Trade Plan Sheet */}
       {tradePlan && (posActions.length > 0 || entryPlans.length > 0) && (
         <div className="flex flex-col gap-3">
@@ -716,6 +1019,7 @@ export function PersonalCopilotPanel({
                   <OrderPlanCard
                     key={`pos-${row.symbol}`}
                     row={row}
+                    convictionItem={convBySymbol.get(row.symbol)}
                     advisory={advisoryBySym[row.symbol]}
                     advisoryOpen={activeAdvisorySym === row.symbol}
                     advisoryLoading={advisoryLoading === row.symbol}
@@ -744,13 +1048,16 @@ export function PersonalCopilotPanel({
           {entryPlans.length > 0 && (
             <div className="flex flex-col gap-2">
               <span className="text-xs font-medium text-muted-foreground">
-                二、 五维共振 Top {conviction?.max_focus ?? 3} 新开仓计划（以损定仓 · 高开不追）
+                {allClimateWatch
+                  ? "二、 气候禁开期右侧观察锚（大盘偏空严禁新挂买单 · 待企稳转暖再低吸）"
+                  : `二、 五维共振 Top ${conviction?.max_focus ?? 3} 新开仓计划（以损定仓 · 高开不追）`}
               </span>
               <div className="grid gap-2.5 md:grid-cols-2">
                 {entryPlans.map((row) => (
                   <OrderPlanCard
                     key={`entry-${row.symbol}`}
                     row={row}
+                    convictionItem={convBySymbol.get(row.symbol)}
                     advisory={advisoryBySym[row.symbol]}
                     advisoryOpen={activeAdvisorySym === row.symbol}
                     advisoryLoading={advisoryLoading === row.symbol}
@@ -782,6 +1089,7 @@ export function PersonalCopilotPanel({
 
 interface OrderPlanCardProps {
   row: PlannedOrderRow;
+  convictionItem?: MonitorConvictionItem;
   advisory?: MonitorAdvisoryReport;
   advisoryOpen: boolean;
   advisoryLoading: boolean;
@@ -794,6 +1102,7 @@ interface OrderPlanCardProps {
 
 function OrderPlanCard({
   row,
+  convictionItem,
   advisory,
   advisoryOpen,
   advisoryLoading,
@@ -803,7 +1112,12 @@ function OrderPlanCard({
   onRunAdvisory,
   onFillDraft,
 }: OrderPlanCardProps) {
-  const isEntry = row.action === "buy_focus" || row.action === "slot_full_watch" || row.action === "skip_small_delta";
+  const isClimateWatch = row.action === "climate_wait_watch";
+  const isEntry =
+    row.action === "buy_focus" ||
+    row.action === "slot_full_watch" ||
+    row.action === "skip_small_delta" ||
+    isClimateWatch;
   const priceLabel =
     row.price_source === "live"
       ? `现价 ${fmtPx(row.ref_close)}${row.prev_close ? ` · 昨收 ${fmtPx(row.prev_close)}` : ""}`
@@ -852,7 +1166,9 @@ function OrderPlanCard({
       {isEntry ? (
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 rounded bg-muted/30 p-2 text-xs">
           <div>
-            <div className="text-muted-foreground">理想挂单区间</div>
+            <div className="text-muted-foreground">
+              {isClimateWatch ? "右侧观察支撑带" : "理想挂单区间"}
+            </div>
             <div className="font-mono font-medium">
               {fmtPx(row.ideal_buy_low)}~{fmtPx(row.ideal_buy_high)}
             </div>
@@ -864,17 +1180,23 @@ function OrderPlanCard({
             </div>
           </div>
           <div>
-            <div className="text-muted-foreground">硬止损价 ({fmtPct(row.stop_distance_pct ? -row.stop_distance_pct : null)})</div>
+            <div className="text-muted-foreground">
+              {isClimateWatch ? "结构防守位" : "硬止损价"} ({fmtPct(row.stop_distance_pct ? -row.stop_distance_pct : null)})
+            </div>
             <div className="font-mono font-medium text-rose-600 dark:text-rose-400">
               {fmtPx(row.stop_price)}
             </div>
           </div>
           <div>
-            <div className="text-muted-foreground">本笔最大亏损</div>
+            <div className="text-muted-foreground">
+              {isClimateWatch ? "执行指令" : "本笔最大亏损"}
+            </div>
             <div className="font-mono font-medium">
-              {row.max_loss_rmb != null
-                ? `${fmtMoney(row.max_loss_rmb)} (${fmtPct(row.max_loss_capital_pct)})`
-                : "—"}
+              {isClimateWatch
+                ? "0 股 · 暂缓新开"
+                : row.max_loss_rmb != null
+                  ? `${fmtMoney(row.max_loss_rmb)} (${fmtPct(row.max_loss_capital_pct)})`
+                  : "—"}
             </div>
           </div>
         </div>
@@ -921,6 +1243,29 @@ function OrderPlanCard({
 
       <p className="text-xs leading-relaxed text-foreground/90">{row.broker_tip}</p>
       {row.reason && <p className="text-xs text-muted-foreground">依据：{row.reason}</p>}
+
+      {convictionItem?.micro_baseline && (
+        <div
+          data-testid={`micro-baseline-${row.symbol}`}
+          className="rounded border border-border/60 bg-muted/20 px-2 py-1 text-[11px] text-muted-foreground"
+        >
+          微观体检基线：{convictionItem.micro_baseline}
+        </div>
+      )}
+
+      {convictionItem?.evidence && convictionItem.evidence.filter(isMicrostructureTag).length > 0 && (
+        <div className="flex flex-wrap gap-1.5 text-xs">
+          {convictionItem.evidence.filter(isMicrostructureTag).map((ev, idx) => (
+            <span
+              key={idx}
+              className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-2 py-0.5 text-emerald-700 dark:text-emerald-300 font-medium"
+            >
+              <CheckCircle2 className="h-3 w-3 shrink-0" />
+              <span>{ev}</span>
+            </span>
+          ))}
+        </div>
+      )}
 
       {row.warnings && row.warnings.length > 0 && (
         <div className="flex flex-col gap-1 text-xs text-amber-700 dark:text-amber-400">

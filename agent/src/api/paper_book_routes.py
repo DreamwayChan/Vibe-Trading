@@ -5,6 +5,7 @@ Mounted by ``agent/api_server.py`` via ``register_paper_book_routes(app)``.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any, Optional
 
@@ -70,37 +71,40 @@ def register_paper_book_routes(
 
     @app.post("/paper-book/step", dependencies=[Depends(require_auth)])
     async def post_paper_book_step(body: StepPaperBookRequest) -> dict:
-        run_id = (body.run_id or "").strip()
-        if run_id:
-            config = load_board_for_strategy(StrategyRef(type="run_dir", run_id=run_id))
-        else:
-            config = load_monitor()
-            run_id = (config.strategy.run_id or "").strip()
-        try:
+        def _step_sync() -> dict:
+            run_id = (body.run_id or "").strip()
+            if run_id:
+                config = load_board_for_strategy(StrategyRef(type="run_dir", run_id=run_id))
+            else:
+                config = load_monitor()
+                run_id = (config.strategy.run_id or "").strip()
             report = step_day(
                 as_of=body.as_of,
                 config=config,
                 book_id=(body.book_id or "").strip() or None,
                 run_dir=resolve_run_dir(run_id),
             )
+            if report.downgraded:
+                save_board(board_id_for_strategy(config.strategy), config)
+            return report.to_dict()
+
+        try:
+            return await asyncio.to_thread(_step_sync)
         except PaperBookError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:  # noqa: BLE001
             logger.exception("paper book step failed")
             raise HTTPException(status_code=500, detail=f"paper book step failed: {exc}") from exc
-        if report.downgraded:
-            save_board(board_id_for_strategy(config.strategy), config)
-        return report.to_dict()
 
     @app.post("/paper-book/soak", dependencies=[Depends(require_auth)])
     async def post_paper_book_soak(body: SoakPaperBookRequest) -> dict:
-        run_id = (body.run_id or "").strip()
-        if run_id:
-            config = load_board_for_strategy(StrategyRef(type="run_dir", run_id=run_id))
-        else:
-            config = load_monitor()
-            run_id = (config.strategy.run_id or "").strip()
-        try:
+        def _soak_sync() -> dict:
+            run_id = (body.run_id or "").strip()
+            if run_id:
+                config = load_board_for_strategy(StrategyRef(type="run_dir", run_id=run_id))
+            else:
+                config = load_monitor()
+                run_id = (config.strategy.run_id or "").strip()
             start, end, sessions = plan_window(start=body.start, end=body.end, days=body.days)
             report = step_range(
                 start=start,
@@ -111,14 +115,17 @@ def register_paper_book_routes(
                 book_id=(body.book_id or "").strip() or None,
                 run_dir=resolve_run_dir(run_id),
             )
+            if report.downgraded:
+                save_board(board_id_for_strategy(config.strategy), config)
+            return report.to_dict()
+
+        try:
+            return await asyncio.to_thread(_soak_sync)
         except PaperBookError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:  # noqa: BLE001
             logger.exception("paper book soak failed")
             raise HTTPException(status_code=500, detail=f"paper book soak failed: {exc}") from exc
-        if report.downgraded:
-            save_board(board_id_for_strategy(config.strategy), config)
-        return report.to_dict()
 
     @app.get("/paper-book/{book_id}", dependencies=[Depends(require_auth)])
     async def get_paper_book(

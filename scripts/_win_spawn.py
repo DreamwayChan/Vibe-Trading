@@ -28,26 +28,45 @@ def main() -> int:
     os.makedirs(os.path.dirname(pid_path), exist_ok=True)
 
     log_fh = open(log_path, "ab", buffering=0)
-    now_iso = datetime.datetime.now().isoformat(timespec="seconds")
-    cmd_str = " ".join(str(x) for x in cfg["cmd"])
-    header = f"\n--- [{now_iso}] starting: {cmd_str} ---\n"
-    log_fh.write(header.encode("utf-8", errors="replace"))
+    try:
+        now_iso = datetime.datetime.now().isoformat(timespec="seconds")
+        cmd_str = " ".join(str(x) for x in cfg["cmd"])
+        header = f"\n--- [{now_iso}] starting: {cmd_str} ---\n"
+        log_fh.write(header.encode("utf-8", errors="replace"))
 
-    DETACHED_PROCESS = 0x00000008
-    CREATE_NEW_PROCESS_GROUP = 0x00000200
-    CREATE_NO_WINDOW = 0x08000000
-    flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+        # Note: Win32 ignores CREATE_NO_WINDOW if combined with DETACHED_PROCESS.
+        # Use CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP for a hidden, isolated
+        # console, and attempt CREATE_BREAKAWAY_FROM_JOB so closing an IDE/terminal
+        # job object does not silently terminate the background service.
+        CREATE_NEW_PROCESS_GROUP = 0x00000200
+        CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+        CREATE_NO_WINDOW = 0x08000000
+        base_flags = CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
 
-    proc = subprocess.Popen(
-        cfg["cmd"],
-        cwd=cfg["cwd"],
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=log_fh,
-        stderr=subprocess.STDOUT,
-        creationflags=flags,
-        close_fds=True,
-    )
+        popen_kwargs = dict(
+            cwd=cfg["cwd"],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            close_fds=True,
+        )
+        try:
+            proc = subprocess.Popen(
+                cfg["cmd"],
+                creationflags=base_flags | CREATE_BREAKAWAY_FROM_JOB,
+                **popen_kwargs,
+            )
+        except OSError:
+            # Parent job object does not permit breakaway (WinError 5); spawn normally.
+            proc = subprocess.Popen(
+                cfg["cmd"],
+                creationflags=base_flags,
+                **popen_kwargs,
+            )
+    finally:
+        log_fh.close()
+
     with open(pid_path, "w", encoding="utf-8") as pf:
         pf.write(str(proc.pid))
     print(proc.pid)

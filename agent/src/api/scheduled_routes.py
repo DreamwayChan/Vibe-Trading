@@ -5,6 +5,7 @@ Mounted by ``agent/api_server.py`` via ``register_scheduled_routes(app, ...)``.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import sys as _sys
@@ -84,19 +85,19 @@ async def _dispatch_scheduled_research_job(job) -> None:
 
 
 async def _dispatch_monitor_scan_job(job) -> None:
-    """Run the monitor board scan synchronously for a scheduled tick."""
-    from src.monitor.scan import MonitorScanError, run_monitor_scan, validate_strategy_ref
+    """Run the monitor board scan off the event loop for a scheduled tick."""
+    from src.monitor.admission import open_strategy_store
+    from src.monitor.scan import run_monitor_scan, validate_strategy_ref
     from src.monitor.store import load_monitor, save_monitor
 
-    from src.monitor.admission import open_strategy_store
+    def _run_sync():
+        cfg = load_monitor()
+        validate_strategy_ref(cfg.strategy)
+        cfg = run_monitor_scan(cfg, strategy_store=open_strategy_store())
+        save_monitor(cfg)
+        return cfg
 
-    config = load_monitor()
-    validate_strategy_ref(config.strategy)
-    try:
-        config = run_monitor_scan(config, strategy_store=open_strategy_store())
-    except MonitorScanError:
-        raise
-    save_monitor(config)
+    config = await asyncio.to_thread(_run_sync)
     buy_sell = sum(1 for s in config.suggestions if s.action in {"buy", "sell"})
     logger.info(
         "monitor scheduled scan job %s finished: %d suggestions (%d actionable), "

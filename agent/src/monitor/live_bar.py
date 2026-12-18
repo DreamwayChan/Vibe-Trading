@@ -325,6 +325,12 @@ def _is_a_share(symbol: str) -> bool:
     return symbol.endswith((".SZ", ".SH", ".BJ"))
 
 
+def _is_a_share_index(symbol: str) -> bool:
+    return (symbol.endswith(".SH") and symbol.startswith("000")) or (
+        symbol.endswith(".SZ") and symbol.startswith("399")
+    )
+
+
 def _last_bar_date(frame: pd.DataFrame) -> date | None:
     try:
         ts = pd.Timestamp(frame.index[-1])
@@ -491,12 +497,20 @@ def _fetch_tencent_chunk(
         last = _positive_float(fields[3])
         if last is None:
             continue
+        raw_vol = _nonneg_float(fields[6]) if len(fields) > 6 else None
+        # Tencent returns shares (股) instead of 100-share lots (手) for STAR (688) and BSE (.BJ) equities.
+        if (
+            raw_vol is not None
+            and not _is_a_share_index(symbol)
+            and (symbol.startswith("688") or symbol.endswith(".BJ"))
+        ):
+            raw_vol = raw_vol / 100.0
         chunk_hits[symbol] = LiveQuote(
             last=last,
             open=_positive_float(fields[5]) if len(fields) > 5 else None,
             high=_positive_float(fields[33]) if len(fields) > 33 else None,
             low=_positive_float(fields[34]) if len(fields) > 34 else None,
-            volume=_nonneg_float(fields[6]) if len(fields) > 6 else None,
+            volume=raw_vol,
             as_of=date.today().isoformat(),
             source="tencent",
         )
@@ -570,12 +584,16 @@ def _fetch_sina_chunk(
         last = _positive_float(fields[3])
         if last is None:
             continue
+        raw_vol = _nonneg_float(fields[8]) if len(fields) > 8 else None
+        # Sina returns shares (股) for all A-share equities (while indices like sh000300 are already in 手).
+        if raw_vol is not None and _is_a_share(symbol) and not _is_a_share_index(symbol):
+            raw_vol = raw_vol / 100.0
         chunk_hits[symbol] = LiveQuote(
             last=last,
             open=_positive_float(fields[1]),
             high=_positive_float(fields[4]),
             low=_positive_float(fields[5]),
-            volume=_nonneg_float(fields[8]) if len(fields) > 8 else None,
+            volume=raw_vol,
             as_of=date.today().isoformat(),
             source="sina",
         )

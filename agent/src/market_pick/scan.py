@@ -155,7 +155,10 @@ def run_market_pick_scan(
     breadth_snap = compute_breadth_from_map(data_map, as_of=as_of_date.isoformat())
     gates = load_catalog_gates(as_of_date.isoformat())
     winner, stance = assign_board_scores(
-        rows, market_regime=market_regime, catalog_gates=gates
+        rows,
+        market_regime=market_regime,
+        catalog_gates=gates,
+        allow_bear_huddle=breadth_snap.allows_bear_huddle_watch,
     )
     _tag_duplicate_boards(rows, universe)
     baseline_as_of = _attach_history_deltas(rows, as_of=as_of_date.isoformat())
@@ -181,7 +184,14 @@ def run_market_pick_scan(
     scanned_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     recommended = winner.bk if winner is not None and stance != "none" else None
     coverage = member_coverage(universe)
-    degraded = _degraded_reason(universe, coverage)
+    degraded = _degraded_reason(universe, coverage, syncing=refresh_lists)
+    breadth_payload = breadth_snap.to_dict()
+    ind_crowding = _compute_realtime_industry_crowding(
+        universe, data_map, as_of=as_of_date.isoformat()
+    )
+    if ind_crowding is not None:
+        breadth_payload["realtime_industry_crowding"] = ind_crowding
+
     return MarketPickResult(
         as_of=as_of_date.isoformat(),
         scanned_at=scanned_at,
@@ -202,7 +212,7 @@ def run_market_pick_scan(
         delta_baseline_as_of=baseline_as_of,
         boards=rows,
         horizons=horizons,
-        breadth=breadth_snap.to_dict(),
+        breadth=breadth_payload,
     )
 
 
@@ -212,19 +222,26 @@ _COVERAGE_OK = 0.98
 def _degraded_reason(
     universe: list[BoardUniverse],
     coverage: float,
+    *,
+    syncing: bool = False,
 ) -> str | None:
     """Plain-language note when the screen rests on a partial board universe.
 
-    Member lists are filled by a slow background warm-up (Eastmoney bans fast
-    bursts), so a cold cache legitimately covers only part of the boards. The
-    ranking is still usable, but the UI must not present it as the full market.
+    Routine scans run strictly offline against the local board baseline (zero
+    Eastmoney API calls); missing boards are only pulled when the user explicitly
+    triggers a taxonomy sync.
     """
     if coverage >= _COVERAGE_OK:
         return None
     missing = sum(1 for board in universe if not board.symbols)
+    if syncing:
+        return (
+            f"板块成分覆盖 {coverage:.0%}（{missing}/{len(universe)} 个板块待补全），"
+            "后台正在低频率补拉，完成后重新扫描即为全市场结果。"
+        )
     return (
-        f"板块成分覆盖 {coverage:.0%}（{missing}/{len(universe)} 个板块待补全），"
-        "后台正在低频率补拉，完成后重新扫描即为全市场结果。"
+        f"板块成分覆盖 {coverage:.0%}（{missing}/{len(universe)} 个板块暂无本地成分缓存），"
+        "日常扫描不主动请求东财接口；如需补全可低频点击「同步东财板块」。"
     )
 
 
@@ -655,4 +672,112 @@ def inspect_board_members(
         "classified": len(symbols) - counts["unclassified"],
         "counts": counts,
         "members": members,
+    }
+
+
+def _compute_realtime_industry_crowding(
+    universe: list[BoardUniverse],
+    data_map: dict[str, pd.DataFrame],
+    *,
+    as_of: str,
+) -> dict[str, Any] | None:
+    """Compute realtime-only industry turnover & limit-up concentration (HHI).
+
+    Kept separate from the historical ``market_breadth`` lake table on purpose:
+    board member snapshots are point-in-time and must not leak survivorship bias
+    into multi-year backtest features.
+    """
+    from src.data.tradability import limit_prices
+
+    industries = [b for b in universe if b.board_type == "industry" and b.symbols]
+    if len(industries) < 5 or not data_map:
+        return None
+
+    cutoff = pd.Timestamp(as_of).normalize()
+    sym_amt_raw: dict[str, float] = {}
+    sym_amt_fb: dict[str, float] = {}
+    sym_is_lu: dict[str, bool] = {}
+
+    needed = {str(s).strip().upper() for b in industries for s in b.symbols if s}
+    for sym in needed:
+        frame = data_map.get(sym)
+        if frame is None or frame.empty or "close" not in frame.columns:
+            continue
+        idx = pd.to_datetime(frame.index, errors="coerce").normalize()
+        sub = frame.loc[idx.notna() & (idx <= cutoff)]
+        if len(sub) < 2:
+            continue
+        last = sub.iloc[-1]
+        prev = sub.iloc[-2]
+        c_now = float(pd.to_numeric(last.get("close"), errors="coerce"))
+        c_prev = float(pd.to_numeric(prev.get("close"), errors="coerce"))
+        if not (np.isfinite(c_now) and np.isfinite(c_prev) and c_now > 0 and c_prev > 0):
+            continue
+        vol = (
+            float(pd.to_numeric(last.get("volume"), errors="coerce"))
+            if "volume" in sub.columns
+            else np.nan
+        )
+        if "volume" in sub.columns and (not np.isfinite(vol) or vol <= 0):
+            continue
+        if "amount" in sub.columns:
+            amt = float(pd.to_numeric(last.get("amount"), errors="coerce"))
+            if np.isfinite(amt) and amt > 0:
+                sym_amt_raw[sym] = amt
+        if np.isfinite(vol) and vol > 0:
+            sym_amt_fb[sym] = c_now * vol * 100.0
+
+        lu_px, _ = limit_prices(c_prev, sym, is_st=False)
+        ret = c_now / c_prev - 1.0
+        if lu_px is not None and abs(ret) <= 0.31:
+            sym_is_lu[sym] = c_now >= lu_px - max(0.005, lu_px * 0.0005)
+
+    active_count = max(len(sym_amt_fb), len(sym_amt_raw))
+    if active_count < 20:
+        return None
+    sym_amt = sym_amt_raw if len(sym_amt_raw) >= 0.85 * active_count else sym_amt_fb
+
+    board_amts: list[tuple[str, str, float]] = []
+    board_lus: list[tuple[str, str, int]] = []
+    for board in industries:
+        codes = [str(s).strip().upper() for s in board.symbols if s]
+        b_amt = sum(sym_amt.get(c, 0.0) for c in codes)
+        b_lu = sum(1 for c in codes if sym_is_lu.get(c, False))
+        if b_amt > 0:
+            board_amts.append((board.bk, board.name, b_amt))
+        if b_lu > 0:
+            board_lus.append((board.bk, board.name, b_lu))
+
+    if len(board_amts) < 5:
+        return None
+
+    tot_amt = sum(x[2] for x in board_amts)
+    if tot_amt <= 0:
+        return None
+    board_amts.sort(key=lambda x: (-x[2], x[0]))
+    top3_share = round(sum(x[2] for x in board_amts[:3]) / tot_amt, 4)
+    top_amt_list = [
+        {"bk": bk, "name": name, "share": round(val / tot_amt, 4)}
+        for bk, name, val in board_amts[:3]
+    ]
+
+    tot_lu = sum(x[2] for x in board_lus)
+    lu_hhi: float | None = None
+    top_lu_list: list[dict[str, Any]] = []
+    if tot_lu > 0:
+        board_lus.sort(key=lambda x: (-x[2], x[0]))
+        top_lu_list = [
+            {"bk": bk, "name": name, "limit_up_count": cnt}
+            for bk, name, cnt in board_lus[:3]
+        ]
+        if tot_lu >= 3:
+            lu_hhi = round(sum((cnt / tot_lu) ** 2 for _, _, cnt in board_lus), 4)
+
+    return {
+        "scope": "realtime_snapshot_only",
+        "industry_count": len(board_amts),
+        "top3_industry_amount_share": top3_share,
+        "top_amount_industries": top_amt_list,
+        "industry_limit_up_hhi": lu_hhi,
+        "top_limit_up_industries": top_lu_list,
     }

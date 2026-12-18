@@ -87,69 +87,150 @@ class SectorRecipe:
 # rerun scripts. Do not "upgrade" a row to a newer run without updating the prop,
 # and do not add a row whose run directory does not exist.
 CATALOG: tuple[SectorRecipe, ...] = (
-    # CRO 医疗研发外包: qfq 全窗重跑（对照已归档的 H4 原始价板）。
-    # +215.87% / 超额 +168.82%，验证门四项全过。
+    # 硬核国产替代80: 唯一五门全过且进入监控可交易池的跨支柱硬科技主版（+220.50% / 超额 +91.05%）。
     SectorRecipe(
-        key="cro",
-        name="医疗研发外包",
-        panel="医疗研发外包 BK1600",
-        confirm_ids=("gtja191_171", "gtja191_075"),
+        key="domsub80",
+        name="硬核国产替代80",
+        panel="硬核国产替代四大支柱80股",
+        confirm_ids=("gtja191_002",),
         use_max_veto=False,
-        run_id="20261111_105004_05_H6_cro_171_075_qfq",
-        prop_file="prop_国泰君安_医疗研发外包_最优.md",
+        run_id="run_20261217_H_dt1_domsub80_seat_reg_pullback_qfq",
+        prop_file="prop_国泰君安_硬核国产替代80_最优.md",
         variant="f0_prime",
     ),
-    # 金属铜: 冻结配方 081+160，qfq 全窗。+113.68% / 超额 +12.13%，四项过门。
+    # 光刻机 BK0884: qfq 全窗至 2026-12-17 + 四维微观排雷（+168.47% / 超额 +44.00%，四项基础门全过）。
     SectorRecipe(
-        key="copper",
-        name="金属铜",
-        panel="金属铜 BK1615",
-        confirm_ids=("gtja191_081", "gtja191_160"),
+        key="litho",
+        name="光刻机",
+        panel="光刻机 BK0884",
+        confirm_ids=("gtja191_168",),
         use_max_veto=False,
-        run_id="20261111_111500_05_H8_copper_081_160_qfq",
-        prop_file="prop_国泰君安_金属铜_最优.md",
+        run_id="run_20261218_H_litho1_bk0884_164_168_micro_qfq",
+        prop_file="prop_国泰君安_光刻机_最优.md",
         variant="f0_prime",
     ),
-    # 虚拟现实: 第二轮单变量 mom_only（确认腿全剔，只按 164 排序）。
-    # run 四项过门（+84.57% / 超额 +47.63%），但事前失效条件第三条使假设判
-    # rejected —— run 合规 ≠ 假设成立。
+    # 半导体 BK1036: 对照研究板（164 + 168/185 确认）。
     SectorRecipe(
-        key="vrar",
-        name="虚拟现实",
-        panel="虚拟现实 BK0722",
-        confirm_ids=(),
+        key="semi",
+        name="半导体",
+        panel="半导体 BK1036",
+        confirm_ids=("gtja191_168", "gtja191_185"),
         use_max_veto=False,
-        run_id="20261111_133500_05_H21_vrar_164only",
-        prop_file="prop_国泰君安_虚拟现实_最优.md",
+        run_id="20261124_174200_05_semi_168_185_qfq",
+        prop_file="prop_国泰君安_半导体设备材料_最优.md",
         variant="f0_prime",
     ),
-    # 趋势股 BK1715: Qlib158 因子组合（vsumn60 动量 + cord30/ksft 确认）。
-    # 旧方案（原始价、仅 monte_carlo 门、窗口止于 2026-11-03）里唯一还活着的
-    # 趋势股报告；保留作为该板块的研究参照。
+    # 存储芯片 BK1137: qfq 全窗至 2026-12-17 重做（046+133+005+微观排雷，+162.14%）。
     SectorRecipe(
-        key="trendstock",
-        name="趋势股",
-        panel="趋势股 BK1715",
-        confirm_ids=("qlib158_cord30", "qlib158_ksft"),
+        key="memory",
+        name="存储芯片",
+        panel="存储芯片 BK1137",
+        confirm_ids=("gtja191_005",),
         use_max_veto=False,
-        run_id="20261103_204727_05_F0_trendstock_vsumn60__cord30_ksft",
-        prop_file="prop_qlib158_趋势股_最优.md",
+        run_id="run_20261218_H_mem1_bk1137_bbi_aroon_micro_qfq",
+        prop_file="prop_国泰君安_存储芯片_最优.md",
         variant="f0_prime",
     ),
-    # 人形机器人: 第二轮单变量 no_timing（关掉 MA20 半仓）。
-    # +41.36% / 超额 -33.87%，门不过；板块大涨而策略跑输，是仓位端损耗的证据。
+    # 算力硬件（光模块∪PCB∪液冷）: 77 股研究参照回测。
+    SectorRecipe(
+        key="compute",
+        name="算力硬件",
+        panel="算力硬件（光模块∪PCB∪液冷）",
+        confirm_ids=("gtja191_178", "gtja191_156"),
+        use_max_veto=False,
+        run_id="20260731_tech3_05_F0_compute_178_156",
+        prop_file="prop_国泰君安_算力硬件_最优.md",
+        variant="f0_prime",
+    ),
+    # AI应用: 209 股研究参照回测。
+    SectorRecipe(
+        key="aiapp",
+        name="AI应用",
+        panel="AI应用 BK1128",
+        confirm_ids=("gtja191_171",),
+        use_max_veto=False,
+        run_id="20260725_193311_05_F0_aiapp_171",
+        prop_file="prop_国泰君安_AI应用_最优.md",
+        variant="f0_prime",
+    ),
+    # 人形机器人 BK1184: qfq 全窗至 2026-12-17 重做（容量核心趋势回踩+四维微观排雷，+60.65%）。
     SectorRecipe(
         key="robot",
         name="人形机器人",
         panel="人形机器人 BK1184",
-        confirm_ids=("gtja191_124", "gtja191_178"),
+        confirm_ids=(),
         use_max_veto=False,
-        run_id="20261111_130500_05_H18_robot_notiming",
+        run_id="run_20261218_H_rob1_bk1184_cap_pullback_micro_qfq",
         prop_file="prop_国泰君安_人形机器人_最优.md",
         variant="f0_prime",
     ),
-    # 创新药: 旧方案唯一一份报告（原始价、短窗，+14.22% / 超额 +3.75%）。
-    # run 已归档，仅作该板块的研究参照，不代表可交易资格。
+    # 虚拟现实 BK0722: qfq 全窗至 2026-12-17 重做（容量核心 048+168+002+微观排雷，+126.49% / 超额 +102.05%）。
+    SectorRecipe(
+        key="vrar",
+        name="虚拟现实",
+        panel="虚拟现实 BK0722",
+        confirm_ids=("gtja191_002",),
+        use_max_veto=False,
+        run_id="run_20261218_H_vrar1_bk0722_cap_048_168_002_micro_qfq",
+        prop_file="prop_国泰君安_虚拟现实_最优.md",
+        variant="f0_prime",
+    ),
+    # 工业母机 BK1004: 78 股研究参照回测。
+    SectorRecipe(
+        key="machine",
+        name="工业母机",
+        panel="工业母机 BK1004",
+        confirm_ids=("gtja191_171", "gtja191_054"),
+        use_max_veto=False,
+        run_id="20260726_084500_03_F0_machine_171_054",
+        prop_file="prop_国泰君安_工业母机_最优.md",
+        variant="f0_prime",
+    ),
+    # 其他专用设备 BK1405: 78 股研究参照回测。
+    SectorRecipe(
+        key="speceq",
+        name="其他专用设备",
+        panel="其他专用设备 BK1405",
+        confirm_ids=("gtja191_127", "gtja191_111"),
+        use_max_veto=False,
+        run_id="20260730_162800_03_F0_speceq_127_111",
+        prop_file="prop_国泰君安_其他专用设备_最优.md",
+        variant="f0_prime",
+    ),
+    # 其他汽车零部件 BK1528: 52 股研究参照回测。
+    SectorRecipe(
+        key="autoparts",
+        name="其他汽车零部件",
+        panel="其他汽车零部件 BK1528",
+        confirm_ids=("gtja191_100", "gtja191_081"),
+        use_max_veto=False,
+        run_id="20260730_162800_03_F0_autoparts_100_081",
+        prop_file="prop_国泰君安_其他汽车零部件_最优.md",
+        variant="f0_prime",
+    ),
+    # 医疗研发外包 BK1600: qfq 全窗至 2026-12-17 重做（纯原版 164+171+微观排雷，+114.22% / 超额 +81.17%）。
+    SectorRecipe(
+        key="cro",
+        name="医疗研发外包",
+        panel="医疗研发外包 BK1600",
+        confirm_ids=("gtja191_171",),
+        use_max_veto=False,
+        run_id="run_20261218_H_cro1600_bk1600_164_171_micro_qfq",
+        prop_file="prop_国泰君安_医疗研发外包_最优.md",
+        variant="f0_prime",
+    ),
+    # 广义 CRO BK0899: qfq 全窗至 2026-12-17 重做（45 股，048+168+002+微观排雷，+99.07% / 超额 +70.44%）。
+    SectorRecipe(
+        key="cro0899",
+        name="CRO",
+        panel="CRO BK0899",
+        confirm_ids=("gtja191_002",),
+        use_max_veto=False,
+        run_id="run_20261218_H_cro0899_bk0899_048_168_002_micro_qfq",
+        prop_file="prop_国泰君安_CRO_最优.md",
+        variant="f0_prime",
+    ),
+    # 创新药 BK1106: 研究参照回测。
     SectorRecipe(
         key="drug",
         name="创新药",
@@ -160,8 +241,29 @@ CATALOG: tuple[SectorRecipe, ...] = (
         prop_file="prop_国泰君安_创新药_最优.md",
         variant="f0_prime",
     ),
-    # 食品饮料: 旧方案唯一一份报告（原始价、短窗，+43.92% / 超额 +57.89%）。
-    # run 已归档，仅作研究参照。
+    # 金属铜 BK1615: qfq 全窗至 2026-12-17 重做（纯原版 164+081+微观排雷）。
+    SectorRecipe(
+        key="copper",
+        name="金属铜",
+        panel="金属铜 BK1615",
+        confirm_ids=("gtja191_081",),
+        use_max_veto=False,
+        run_id="run_20261218_H_copper1_bk1615_164_081_micro_qfq",
+        prop_file="prop_国泰君安_金属铜_最优.md",
+        variant="f0_prime",
+    ),
+    # 炼焦煤 BK1494: 10 股研究参照回测。
+    SectorRecipe(
+        key="coking",
+        name="炼焦煤",
+        panel="炼焦煤 BK1494",
+        confirm_ids=("gtja191_093", "gtja191_171"),
+        use_max_veto=False,
+        run_id="20260827_085000_05_F0_coking_093_171",
+        prop_file="prop_国泰君安_焦煤_最优.md",
+        variant="f0_prime",
+    ),
+    # 食品饮料 BK0438: 研究参照回测。
     SectorRecipe(
         key="foodbev",
         name="食品饮料",
@@ -172,16 +274,15 @@ CATALOG: tuple[SectorRecipe, ...] = (
         prop_file="prop_国泰君安_食品饮料_最优.md",
         variant="f0_prime",
     ),
-    # 存储芯片: 第二轮单变量去 185，只留 164+070。qfq 全窗 +96.24%，
-    # 但超额 -71.94% —— 门过而不跑赢基准，归档；该板块现无更好的存活报告。
+    # 趋势股 BK1715: qfq 全窗至 2026-12-17 重做（纯原版 017+164+012+微观排雷，2026 OOS 夏普 1.07）。
     SectorRecipe(
-        key="memory",
-        name="存储芯片",
-        panel="存储芯片 BK1137",
-        confirm_ids=("gtja191_070",),
+        key="trendstock",
+        name="趋势股",
+        panel="趋势股 BK1715",
+        confirm_ids=("gtja191_012",),
         use_max_veto=False,
-        run_id="20261111_134500_05_H22_memory_164_070",
-        prop_file="prop_国泰君安_存储芯片_最优.md",
+        run_id="run_20261218_H_trend1_bk1715_017_164_012_micro_qfq",
+        prop_file="prop_gtja191_趋势股_最优.md",
         variant="f0_prime",
     ),
 )

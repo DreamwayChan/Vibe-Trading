@@ -62,10 +62,39 @@ def assess_event_risks(
     as_of: str,
     data_map: Mapping[str, pd.DataFrame] | None = None,
     events: Sequence[Mapping[str, Any]] | None = None,
+    seat_signals: Mapping[str, Mapping[str, Any]] | None = None,
+    hot_ranks: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, list[str]]:
-    """Return ``symbol -> [flag, ...]`` where ``veto:...`` blocks new focus buys."""
-    as_of_date = dt.date.fromisoformat(str(as_of)[:10])
+    """Return ``symbol -> [flag, ...]`` where ``veto:...`` blocks new focus buys and ``info:...`` adds positive microstructure context."""
+    as_of_iso = str(as_of)[:10]
+    as_of_date = dt.date.fromisoformat(as_of_iso)
     rows = list(events) if events is not None else load_local_events()
+
+    dt_by_sym: dict[str, Mapping[str, Any]] = {}
+    if seat_signals is not None:
+        dt_by_sym = {str(k).strip().upper(): v for k, v in seat_signals.items() if isinstance(v, Mapping)}
+    elif events is None:
+        try:
+            from src.data.dragon_tiger import latest_symbol_seat_signals
+
+            dt_by_sym = latest_symbol_seat_signals(symbols, as_of=as_of_iso, lookback_days=3)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("dragon_tiger lake lookup skipped: %s", exc)
+            dt_by_sym = {}
+
+    hr_by_sym: dict[str, Mapping[str, Any]] = {}
+    if hot_ranks is not None:
+        hr_by_sym = {str(k).strip().upper(): v for k, v in hot_ranks.items() if isinstance(v, Mapping)}
+    elif events is None:
+        try:
+            from src.data.hot_rank import latest_symbol_hot_ranks
+
+            hr_by_sym = latest_symbol_hot_ranks(symbols, as_of=as_of_iso, lookback_days=2)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("hot_rank lake lookup skipped: %s", exc)
+            hr_by_sym = {}
+
+    bench_frame = (data_map or {}).get("000300.SH")
 
     by_sym: dict[str, list[Mapping[str, Any]]] = {}
     for row in rows:
@@ -116,13 +145,135 @@ def assess_event_risks(
             flags.append("1月下旬年度业绩预告密集窗口，防范商誉/预亏暴雷")
 
         frame = (data_map or {}).get(sym)
-        bar_warn = _abnormal_bar_warning(frame, as_of=as_of)
+        bar_warn = _abnormal_bar_warning(frame, as_of=as_of_iso)
         if bar_warn:
             flags.append(bar_warn)
+
+        reg_flag = _regulatory_flag(sym, frame, as_of=as_of_iso, benchmark_frame=bench_frame)
+        if reg_flag:
+            flags.append(reg_flag)
+
+        seat_flag = _dragon_tiger_flag(dt_by_sym.get(sym))
+        if seat_flag:
+            flags.append(seat_flag)
+
+        att_flag = _retail_attention_flag(
+            sym,
+            frame,
+            as_of=as_of_iso,
+            hr_record=hr_by_sym.get(sym),
+            dt_record=dt_by_sym.get(sym),
+        )
+        if att_flag:
+            flags.append(att_flag)
 
         if flags:
             out[sym] = flags
     return out
+
+
+def _regulatory_flag(
+    symbol: str,
+    frame: pd.DataFrame | None,
+    *,
+    as_of: str,
+    benchmark_frame: pd.DataFrame | None = None,
+) -> str | None:
+    """Translate abnormal-fluctuation / severe-regulation lifecycle into risk or info flags."""
+    if frame is None or getattr(frame, "empty", True):
+        return None
+    try:
+        from src.data.regulatory import compute_symbol_regulatory_snapshot
+
+        snap = compute_symbol_regulatory_snapshot(
+            symbol,
+            frame,
+            as_of=as_of,
+            benchmark_frame=benchmark_frame,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("regulatory snapshot skipped for %s: %s", symbol, exc)
+        return None
+    if snap is None:
+        return None
+    if snap.reg_status == "post_regulation_broken":
+        return f"veto:重点监管期满走弱破位（{snap.note}）"
+    if snap.reg_status in ("in_regulation", "near_severe") and snap.note:
+        return snap.note
+    if snap.reg_status == "post_regulation_strong" and snap.note:
+        return f"info:{snap.note}"
+    if (
+        snap.near_abn_dodge_zone
+        and snap.room_to_abn_next is not None
+        and snap.room_to_abn_next <= snap.daily_band * 0.55
+        and snap.note
+    ):
+        return f"info:{snap.note}"
+    return None
+
+
+def _dragon_tiger_flag(record: Mapping[str, Any] | None) -> str | None:
+    """Translate recent Dragon-Tiger seat structure into veto / caution / info flags."""
+    if not record:
+        return None
+    structure = str(record.get("seat_structure") or "").strip()
+    dt_date = str(record.get("date") or "")[:10]
+    lhasa_ratio = _opt_float(record.get("lhasa_buy_ratio")) or 0.0
+    inst_net = _opt_float(record.get("inst_net")) or 0.0
+    b_net = _opt_float(record.get("billboard_net")) or 0.0
+
+    if structure == "retail_takeover":
+        return f"veto:龙虎榜拉萨散户团接盘派发({dt_date}, 拉萨买占比{lhasa_ratio * 100:.0f}%)"
+    if structure == "net_distribution":
+        if inst_net <= -2.0e7:
+            return f"veto:龙虎榜机构大额净卖出({dt_date}, 机构净卖{abs(inst_net) / 1e4:.0f}万)"
+        return f"龙虎榜主力席位大额净流出({dt_date}, 净额{b_net / 1e4:+.0f}万)"
+    if structure == "inst_accumulation":
+        return f"info:龙虎榜机构席位净锁仓({dt_date}, 机构净买{inst_net / 1e4:+.0f}万)"
+    if structure == "hotmoney_relay":
+        return f"info:龙虎榜游资/北向合力主买({dt_date}, 净额{b_net / 1e4:+.0f}万)"
+    return None
+
+
+def _retail_attention_flag(
+    symbol: str,
+    frame: pd.DataFrame | None,
+    *,
+    as_of: str,
+    hr_record: Mapping[str, Any] | None = None,
+    dt_record: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Translate retail attention climax stagnation / ebbing breakdown into veto or caution flags."""
+    if frame is None or getattr(frame, "empty", True):
+        return None
+    rk_val: int | None = None
+    if hr_record and hr_record.get("rank") is not None:
+        try:
+            rk_val = int(hr_record["rank"])
+        except (TypeError, ValueError):
+            rk_val = None
+    try:
+        from src.data.retail_attention import compute_symbol_retail_attention
+
+        snap = compute_symbol_retail_attention(
+            symbol,
+            frame,
+            as_of=as_of,
+            hot_rank=rk_val,
+            dt_record=dt_record,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("retail_attention skipped for %s: %s", symbol, exc)
+        return None
+    if snap is None:
+        return None
+    if snap.double_retail_trap:
+        return f"veto:人气过热与散户接盘退潮共振（{snap.note}）"
+    if snap.state == "attention_ebbing" and (snap.avg_5d_buyer_pnl or 0.0) <= -0.055:
+        return f"veto:高人气爆量后退潮深套破位（{snap.note}）"
+    if snap.state in ("climax_exhaustion", "attention_ebbing") and snap.note:
+        return snap.note
+    return None
 
 
 def _abnormal_bar_warning(frame: pd.DataFrame | None, *, as_of: str) -> str | None:

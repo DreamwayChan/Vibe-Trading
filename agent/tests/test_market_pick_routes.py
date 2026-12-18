@@ -294,3 +294,39 @@ def test_routes_expose_horizons_breadth_provisional_status_and_members(
     assert mem_res.status_code == 200
     assert mem_res.json()["members"][0]["symbol"] == "600362.SH"
 
+
+def test_routine_scan_does_not_spawn_background_warmup_only_explicit_sync_does(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Routine POST /market-pick/scan must not start background Eastmoney warm-up."""
+    today = date.today().isoformat()
+    warm_calls: list[str] = []
+    monkeypatch.setattr(
+        "src.api.market_pick_routes._start_warm_up",
+        lambda: warm_calls.append("warm"),
+    )
+    fake = MarketPickResult(
+        as_of=today,
+        scanned_at=f"{today}T02:00:00+00:00",
+        stance="none",
+        reason="offline",
+        unique_symbols=100,
+        member_coverage=1.0,
+        boards=[BoardScore(bk="BK1615", name="金属铜", board_type="industry")],
+    )
+    monkeypatch.setattr(
+        "src.api.market_pick_routes.run_market_pick_scan",
+        lambda **kw: fake,
+    )
+
+    # Routine scan (refresh_lists=False) -> zero background warm-up
+    res1 = client.post("/market-pick/scan", json={"force": True})
+    assert res1.status_code == 200
+    assert warm_calls == []
+
+    # Explicit taxonomy sync (refresh_lists=True) -> allowed to warm missing boards
+    res2 = client.post("/market-pick/scan", json={"force": True, "refresh_lists": True})
+    assert res2.status_code == 200
+    assert warm_calls == ["warm"]
+
+

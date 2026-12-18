@@ -282,7 +282,7 @@ def run_monitor_scan(
                 as_of_date,
                 runs_root=root,
             )
-        except Exception as exc:  # noqa: BLE001 — never fail the scan on report refresh
+        except (Exception, SystemExit) as exc:  # noqa: BLE001 — never let sys.exit kill API server
             logger.warning(
                 "monitor report refresh crashed for %s: %s",
                 strategy.run_id,
@@ -369,7 +369,7 @@ def _scan_run_dir(
 
     try:
         signal_map = engine.generate(data_map)
-    except Exception as exc:
+    except (Exception, SystemExit) as exc:
         raise MonitorScanError(f"SignalEngine.generate failed: {exc}") from exc
 
     if not isinstance(signal_map, dict):

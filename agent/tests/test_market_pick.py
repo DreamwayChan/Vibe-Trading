@@ -225,8 +225,8 @@ def test_catalog_bk_union_and_aliases() -> None:
     assert catalog_key_for_board("BK1106", "创新药") == "drug"
     # Name-only rows still resolve (panel may omit the BK token).
     assert catalog_key_for_board("BK0000", "食品饮料") == "foodbev"
+    assert catalog_key_for_board("BK0899", "CRO") == "cro0899"
     # Rows that were dropped with their deleted backtests must not resolve.
-    assert catalog_key_for_board("BK0899", "CRO") is None
     assert catalog_key_for_board("BK1326") is None
     assert catalog_key_for_board("BK9999", "没有这个板") is None
 
@@ -706,9 +706,10 @@ def test_board_list_falls_back_to_latest_cache(
     assert not (stale_dir / "2024-01-02.json").exists()
 
 
-def test_board_list_skips_stale_cache(
+def test_board_list_retains_older_cache_without_30d_eviction(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    """Board taxonomy older than 30 days must keep serving when clist is down."""
     import src.market_pick.boards as boards
 
     cache = _use_tmp_cache(monkeypatch, tmp_path)
@@ -722,8 +723,9 @@ def test_board_list_skips_stale_cache(
         raise ConnectionError("Remote end closed connection without response")
 
     monkeypatch.setattr(boards, "_fetch_board_list", boom)
-    with pytest.raises(ConnectionError):
-        boards._load_board_list(date(2024, 1, 2), refresh=True)
+    rows = boards._load_board_list(date(2024, 1, 2), refresh=True)
+    assert rows[0]["bk"] == "BK1615"
+    assert boards._fallback_source_date == "2023-11-01"
 
 
 def test_member_cache_within_ttl_skips_network(
@@ -1963,5 +1965,46 @@ def test_inspect_board_members_offline_drill_down(
     assert detail["members"][0]["bucket"] == "rs"
     assert detail["members"][1]["symbol"] == "600002.SH"
     assert detail["members"][1]["bucket"] == "knife"
+
+
+def test_routine_scan_runs_100pct_offline_even_with_60d_old_caches(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Routine load_board_universe(refresh_lists=False) must issue zero Eastmoney calls."""
+    import src.market_pick.boards as boards
+
+    cache = _use_tmp_cache(monkeypatch, tmp_path)
+    _seed_board_list(
+        cache,
+        date(2026, 10, 15),
+        [
+            {"bk": "BK1615", "name": "金属铜", "board_type": "industry"},
+            {"bk": "BK1137", "name": "存储芯片", "board_type": "concept"},
+        ],
+    )
+    old_dir1 = cache / "members" / "2026-10-15"
+    old_dir2 = cache / "members" / "2026-11-04"
+    old_dir1.mkdir(parents=True)
+    old_dir2.mkdir(parents=True)
+    (old_dir1 / "BK1615.json").write_text('["600362.SH", "000630.SZ"]', encoding="utf-8")
+    (old_dir2 / "BK1137.json").write_text('["688008.SH"]', encoding="utf-8")
+
+    def forbid_eastmoney(url: str, *, params: dict) -> dict:
+        raise AssertionError(f"routine scan must never contact Eastmoney: {url}")
+
+    monkeypatch.setattr(boards, "get_json", forbid_eastmoney)
+
+    universe = boards.load_board_universe(date(2026, 12, 18), refresh_lists=False)
+    assert len(universe) == 2
+    by_bk = {b.bk: b.symbols for b in universe}
+    assert by_bk["BK1615"] == ["600362.SH", "000630.SZ"]
+    assert by_bk["BK1137"] == ["688008.SH"]
+    # Baseline file was automatically consolidated on disk for subsequent O(1) reads.
+    assert (cache / "baseline_universe.json").is_file()
+    diag = boards.clist_status(date(2026, 12, 18))
+    assert diag["offline_ready"] is True
+    assert diag["boards_with_members"] == 2
+    assert diag["member_coverage_cached"] == 1.0
+
 
 

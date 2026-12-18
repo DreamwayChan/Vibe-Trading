@@ -83,9 +83,12 @@ _MEMBER_FIELDS = "f12,f13,f14"
 # when the client is not banned, and a retry is much cheaper than losing the
 # whole board universe for the day.
 _RETRY_BACKOFF_S = 2.0
-# Board-list / member caches older than this are considered stale and will not
-# mask a fetch outage.
-_MAX_CACHE_AGE_DAYS = 30
+# Board-list / member caches never expire into fatal missing data: once cached
+# on disk (or consolidated into ``baseline_universe.json``), routine scans run
+# 100% offline against the local board universe + Data Center bars without ever
+# contacting Eastmoney ``clist``. Explicit ``refresh_lists=True`` syncs update
+# the baseline incrementally when Eastmoney / Tushare is reachable.
+_MAX_CACHE_AGE_DAYS: int | None = None
 
 # --- Request-pressure guard -------------------------------------------------
 # A full first-refresh of the day costs ~1 call per board (500+) plus the two
@@ -174,7 +177,11 @@ _BULK_FS = "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81+s:2048"
 _BULK_FIELDS = "f12,f13,f14,f100,f103"
 _BULK_PAGE_SIZE = 5000
 _BULK_CALLS_ENV = "VIBE_TRADING_MARKET_PICK_BULK_CALLS"
-_DEFAULT_BULK_CALLS = 6
+# Eastmoney's clist endpoint often caps each response page to 100 rows even when
+# pz=5000 is requested (~56 pages for ~5,500 A-shares). Allow 80 pages so an
+# explicit taxonomy sync can complete in one checkpointed pass instead of
+# perpetually aborting at page 6.
+_DEFAULT_BULK_CALLS = 80
 _BULK_MIN_MISSING_ENV = "VIBE_TRADING_MARKET_PICK_BULK_MIN_MISSING"
 _DEFAULT_BULK_MIN_MISSING = 25
 _BULK_VALIDATE_SAMPLES = 12
@@ -224,6 +231,9 @@ _gap = _DEFAULT_CLIST_GAP_S
 _next_fire = 0.0
 # Monotonic start of the current scan (bounds inline cold fills by wall clock).
 _scan_started_at: float | None = None
+# Memoized probe flag so low-point Tushare tokens (error 40203 on dc_index) are
+# only checked once per process during explicit taxonomy syncs.
+_tushare_dc_unsupported = False
 
 
 class ClistUnavailable(RuntimeError):
@@ -562,26 +572,52 @@ def load_board_universe(
     *,
     refresh_lists: bool = False,
 ) -> list[BoardUniverse]:
-    """Industry + concept boards with constituents, using the daily member cache.
+    """Industry + concept boards with constituents, offline-first by default.
 
-    Each call is one scan: the per-scan clist request budget restarts here,
-    while a ban cooldown (if one tripped earlier) is still honored.
+    Routine scans (``refresh_lists=False``) run 100% offline whenever a local
+    board universe with cached constituents exists on disk (consolidated into
+    ``baseline_universe.json`` or under ``boards/`` + ``members/``): zero
+    Eastmoney ``clist`` requests are issued, avoiding IP rate-limits completely.
 
-    A bulk all-market sweep runs first when much of the taxonomy is still cold:
-    it covers hundreds of boards for a handful of requests, so the scan does not
-    spend its whole inline budget filling 40 boards one by one.
+    Network sync runs only when ``refresh_lists=True`` (explicit user sync) or
+    on a brand-new cold install that has zero cached board constituents on disk.
     """
     global _scan_started_at
     _reset_clist_state()
     _scan_started_at = time.monotonic()
+
+    if not refresh_lists:
+        offline = _load_offline_board_universe(as_of)
+        if offline is not None:
+            return offline
+
+    if refresh_lists:
+        ts_universe = _try_tushare_dc_universe(as_of)
+        if ts_universe is not None:
+            return ts_universe
+
     boards = _load_board_list(as_of, refresh=refresh_lists)
     try:
-        bulk_fill_members(as_of, boards, force_retry=refresh_lists)
+        bulk_fill_members(
+            as_of,
+            boards,
+            force_retry=refresh_lists,
+            refresh_expired=refresh_lists,
+        )
     except Exception:  # noqa: BLE001 — bulk is an accelerator, never a blocker
         logger.exception("market-pick bulk member fill failed; using per-board fill")
+
+    prefetched = _resolve_cached_members_batch(
+        as_of, [str(meta.get("bk") or "") for meta in boards]
+    )
     out: list[BoardUniverse] = []
     for meta in boards:
-        symbols = _load_constituents(as_of, meta["bk"], refresh=refresh_lists)
+        bk = str(meta["bk"]).upper()
+        cached_hit = prefetched.get(bk)
+        if cached_hit is not None and cached_hit[1]:
+            symbols = list(cached_hit[1])
+        else:
+            symbols = _load_constituents(as_of, bk, refresh=refresh_lists)
         out.append(
             BoardUniverse(
                 bk=meta["bk"],
@@ -590,7 +626,181 @@ def load_board_universe(
                 symbols=symbols,
             )
         )
+    try:
+        consolidate_local_universe()
+    except Exception:  # noqa: BLE001 — baseline persistence is best-effort
+        logger.debug("market-pick baseline consolidation skipped", exc_info=True)
     return out
+
+
+def _load_offline_board_universe(as_of: date) -> list[BoardUniverse] | None:
+    """Build the board universe strictly from local disk (zero network calls).
+
+    Returns ``None`` only on a completely cold install with no cached board list
+    or zero cached constituent lists across all boards.
+    """
+    boards = _load_local_board_list_offline(as_of)
+    if not boards:
+        return None
+    bks = [str(meta.get("bk") or "").upper() for meta in boards if meta.get("bk")]
+    members_by_bk = _resolve_cached_members_batch(as_of, bks)
+    covered = sum(1 for entry in members_by_bk.values() if entry[1])
+    if covered == 0:
+        return None
+    if not _baseline_path().is_file():
+        try:
+            consolidate_local_universe()
+        except Exception:  # noqa: BLE001
+            logger.debug("market-pick initial baseline write skipped", exc_info=True)
+    out: list[BoardUniverse] = []
+    for meta in boards:
+        bk = str(meta["bk"]).upper()
+        hit = members_by_bk.get(bk)
+        out.append(
+            BoardUniverse(
+                bk=meta["bk"],
+                name=meta["name"],
+                board_type=meta["board_type"],  # type: ignore[arg-type]
+                symbols=list(hit[1]) if hit is not None else [],
+            )
+        )
+    logger.info(
+        "market-pick: loaded %d/%d boards offline from local cache (0 Eastmoney calls)",
+        covered,
+        len(out),
+    )
+    return out
+
+
+def _load_local_board_list_offline(as_of: date) -> list[dict[str, Any]]:
+    """Return the best available local board taxonomy without touching the network."""
+    today_rows = _read_board_list_file(_list_path(as_of))
+    if today_rows:
+        return _filter_board_rows(today_rows) or today_rows
+    entry = _latest_cached_board_list_entry(as_of)
+    if entry is not None and entry[1]:
+        return _filter_board_rows(entry[1]) or entry[1]
+    return []
+
+
+def _try_tushare_dc_universe(as_of: date) -> list[BoardUniverse] | None:
+    """Optional zero-Eastmoney taxonomy sync via Tushare ``dc_index`` + ``dc_member``.
+
+    Requires Tushare points >= 6000. On permission error (40203) or missing tokens,
+    marks ``_tushare_dc_unsupported`` for the process and falls back immediately.
+    """
+    global _tushare_dc_unsupported
+    if _tushare_dc_unsupported:
+        return None
+    try:
+        from backtest.loaders.tushare_pool import (
+            PoolApiProxy,
+            get_tushare_pool,
+            resolve_tushare_tokens,
+        )
+
+        if not resolve_tushare_tokens():
+            return None
+        pro = PoolApiProxy(get_tushare_pool())
+    except Exception:  # noqa: BLE001
+        return None
+
+    # Probe up to 5 recent calendar days to find the latest settled dc_index date.
+    idx_df = None
+    trade_ymd = ""
+    for offset in range(0, 6):
+        cand = (as_of - timedelta(days=offset)).strftime("%Y%m%d")
+        try:
+            df = pro.dc_index(trade_date=cand, fields="ts_code,name,idx_type,total_mv")
+        except Exception as exc:  # noqa: BLE001
+            msg = str(exc)
+            if "40203" in msg or "没有接口" in msg or "权限" in msg:
+                _tushare_dc_unsupported = True
+                logger.info("market-pick: Tushare dc_index not authorized; using Eastmoney/cache")
+                return None
+            logger.debug("market-pick Tushare dc_index(%s) failed: %s", cand, exc)
+            return None
+        if df is not None and not getattr(df, "empty", True):
+            idx_df = df
+            trade_ymd = cand
+            break
+
+    if idx_df is None or getattr(idx_df, "empty", True):
+        return None
+
+    try:
+        mem_df = pro.dc_member(trade_date=trade_ymd, fields="ts_code,con_code")
+    except Exception as exc:  # noqa: BLE001
+        msg = str(exc)
+        if "40203" in msg or "没有接口" in msg or "权限" in msg:
+            _tushare_dc_unsupported = True
+        logger.debug("market-pick Tushare dc_member(%s) failed: %s", trade_ymd, exc)
+        return None
+
+    if mem_df is None or getattr(mem_df, "empty", True):
+        return None
+
+    members_map: dict[str, list[str]] = {}
+    for row in mem_df.itertuples(index=False):
+        raw_bk = str(getattr(row, "ts_code", "") or "").split(".")[0].strip().upper()
+        con = str(getattr(row, "con_code", "") or "").strip().upper()
+        if not raw_bk.startswith("BK") or not con.endswith((".SH", ".SZ")):
+            continue
+        code_digits = con.split(".")[0]
+        if code_digits.startswith(("4", "8", "92", "900", "200")):
+            continue
+        bucket = members_map.setdefault(raw_bk, [])
+        if con not in bucket:
+            bucket.append(con)
+
+    if len(members_map) < 50:
+        return None
+
+    board_rows: list[dict[str, Any]] = []
+    universe: list[BoardUniverse] = []
+    seen_bk: set[str] = set()
+    for row in idx_df.itertuples(index=False):
+        bk = str(getattr(row, "ts_code", "") or "").split(".")[0].strip().upper()
+        name = str(getattr(row, "name", "") or "").strip()
+        idx_type = str(getattr(row, "idx_type", "") or "").strip()
+        if not bk.startswith("BK") or not name or bk in seen_bk:
+            continue
+        if _is_excluded_board_name(name):
+            continue
+        if "地域" in idx_type:
+            continue
+        btype: BoardType = "concept" if "概念" in idx_type else "industry"
+        seen_bk.add(bk)
+        syms = sorted(members_map.get(bk, []))
+        board_rows.append(
+            {
+                "bk": bk,
+                "name": name,
+                "board_type": btype,
+                "turnover": _as_float(getattr(row, "total_mv", 0.0)),
+            }
+        )
+        if syms:
+            try:
+                _atomic_write(_member_path(as_of, bk), syms, durable=False)
+            except OSError:
+                pass
+        universe.append(BoardUniverse(bk=bk, name=name, board_type=btype, symbols=syms))
+
+    if not board_rows:
+        return None
+    _atomic_write(_list_path(as_of), board_rows)
+    try:
+        consolidate_local_universe()
+    except Exception:  # noqa: BLE001
+        pass
+    logger.info(
+        "market-pick: synced %d boards (%d with members) from Tushare dc_index/dc_member (%s)",
+        len(universe),
+        sum(1 for b in universe if b.symbols),
+        trade_ymd,
+    )
+    return universe
 
 
 def unique_symbols(boards: list[BoardUniverse]) -> list[str]:
@@ -626,14 +836,12 @@ def _load_board_list(as_of: date, *, refresh: bool) -> list[dict[str, Any]]:
         recent = _latest_cached_board_list_entry(as_of)
         if recent is not None:
             cached_day, cached_rows = recent
-            if (as_of - cached_day).days <= _list_ttl_days():
-                logger.info(
-                    "market-pick board list: reusing cached taxonomy from %s "
-                    "(within %dd TTL; pass refresh_lists=true to re-pull)",
-                    cached_day.isoformat(),
-                    _list_ttl_days(),
-                )
-                return _filter_board_rows(cached_rows) or cached_rows
+            logger.info(
+                "market-pick board list: reusing local taxonomy from %s "
+                "(offline-first; pass refresh_lists=true to re-pull)",
+                cached_day.isoformat(),
+            )
+            return _filter_board_rows(cached_rows) or cached_rows
     rows: list[dict[str, Any]] = []
     failure: Exception | None = None
     for board_type in ("industry", "concept"):
@@ -1321,19 +1529,18 @@ def bulk_fill_members(
     boards: list[dict[str, Any]],
     *,
     force_retry: bool = False,
+    refresh_expired: bool = False,
 ) -> int:
-    """Fill every missing member cache from one all-market sweep.
+    """Fill missing (and optionally TTL-expired) member caches from one all-market sweep.
 
-    Only missing boards are written; an existing (per-board or earlier bulk)
-    file is authoritative and never overwritten. At most one sweep is attempted
-    per calendar day — the state file records ``ok``/``rejected`` so repeated
-    scans and process restarts do not re-spend the calls.
+    Existing same-day member files are authoritative and never overwritten. At
+    most one sweep is attempted per calendar day unless ``force_retry`` is True.
     """
     if not boards or not _clist_ready():
         return 0
     state = _read_bulk_state()
     if state.get("date") == as_of.isoformat():
-        if state.get("status") in {"ok", "rejected"}:
+        if state.get("status") in {"ok", "rejected"} and not force_retry:
             return 0
         # A sweep that came back truncated would come back truncated again;
         # retrying it on every scan would burn the whole call budget unless
@@ -1341,10 +1548,18 @@ def bulk_fill_members(
         age = time.time() - _as_float(state.get("at"))
         if not force_retry and state.get("status") == "aborted" and age < _BULK_RETRY_AFTER_S:
             return 0
-    missing = [
-        meta for meta in boards if _member_cache_entry(as_of, str(meta.get("bk") or "")) is None
-    ]
-    if len(missing) < _bulk_min_missing():
+    bks = [str(meta.get("bk") or "").upper() for meta in boards if meta.get("bk")]
+    cached_map = _resolve_cached_members_batch(as_of, bks)
+    ttl = _member_ttl_days()
+    candidates: list[dict[str, Any]] = []
+    for meta in boards:
+        bk = str(meta.get("bk") or "").upper()
+        hit = cached_map.get(bk)
+        if hit is None:
+            candidates.append(meta)
+        elif refresh_expired and (as_of - hit[0]).days > ttl:
+            candidates.append(meta)
+    if len(candidates) < _bulk_min_missing():
         return 0
 
     swept = _bulk_sweep(as_of)
@@ -1421,12 +1636,158 @@ def _member_path(as_of: date, bk: str) -> Path:
 _fallback_source_date: str | None = None
 
 
+def _baseline_path() -> Path:
+    return market_pick_dir() / "baseline_universe.json"
+
+
+def _read_baseline() -> dict[str, Any] | None:
+    path = _baseline_path()
+    if not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("market-pick baseline universe unreadable: %s", exc)
+        return None
+    return raw if isinstance(raw, dict) and isinstance(raw.get("boards"), list) else None
+
+
+def consolidate_local_universe() -> dict[str, Any]:
+    """Merge all local board lists and member files into ``baseline_universe.json``.
+
+    Eliminates any cache-age cliff: every board and its newest known constituent
+    list across ``boards/*.json`` and ``members/YYYY-MM-DD/BK*.json`` are unified
+    into one single-read local baseline file so routine scans load 1,000+ boards
+    in milliseconds with zero Eastmoney API requests.
+    """
+    root = market_pick_dir()
+    existing = _read_baseline() or {}
+    existing_by_bk: dict[str, dict[str, Any]] = {}
+    for item in existing.get("boards") or []:
+        if isinstance(item, dict) and item.get("bk"):
+            existing_by_bk[str(item["bk"]).strip().upper()] = dict(item)
+
+    boards_dir = root / "boards"
+    list_dates: list[date] = []
+    if boards_dir.is_dir():
+        for child in boards_dir.iterdir():
+            if child.is_file() and child.suffix == ".json":
+                try:
+                    list_dates.append(date.fromisoformat(child.stem))
+                except ValueError:
+                    continue
+    list_dates.sort(reverse=True)
+
+    ordered_metas: list[dict[str, Any]] = []
+    seen_bks: set[str] = set()
+    newest_list_date: str | None = str(existing.get("list_date") or "") or None
+    for ldate in list_dates:
+        rows = _read_board_list_file(boards_dir / f"{ldate.isoformat()}.json")
+        if not rows:
+            continue
+        if newest_list_date is None or ldate.isoformat() > newest_list_date:
+            newest_list_date = ldate.isoformat()
+        for row in rows:
+            bk = str(row.get("bk") or "").strip().upper()
+            name = str(row.get("name") or "").strip()
+            if not bk or not name or bk in seen_bks:
+                continue
+            seen_bks.add(bk)
+            ordered_metas.append(
+                {
+                    "bk": bk,
+                    "name": name,
+                    "board_type": str(row.get("board_type") or "industry"),
+                    "turnover": _as_float(row.get("turnover")),
+                }
+            )
+
+    for bk, prev in existing_by_bk.items():
+        if bk not in seen_bks and prev.get("name"):
+            seen_bks.add(bk)
+            ordered_metas.append(
+                {
+                    "bk": bk,
+                    "name": str(prev["name"]),
+                    "board_type": str(prev.get("board_type") or "industry"),
+                    "turnover": _as_float(prev.get("turnover")),
+                }
+            )
+
+    members_root = root / "members"
+    member_dates: list[date] = []
+    if members_root.is_dir():
+        for day_dir in members_root.iterdir():
+            if day_dir.is_dir():
+                try:
+                    member_dates.append(date.fromisoformat(day_dir.name))
+                except ValueError:
+                    continue
+    member_dates.sort(reverse=True)
+
+    newest_members: dict[str, tuple[str, list[str]]] = {}
+    for mdate in member_dates:
+        day_iso = mdate.isoformat()
+        day_dir = members_root / day_iso
+        for fpath in day_dir.iterdir():
+            if not fpath.is_file() or fpath.suffix.lower() != ".json":
+                continue
+            bk = fpath.stem.strip().upper()
+            if not bk or bk in newest_members:
+                continue
+            codes = _read_member_file(fpath)
+            if codes:
+                newest_members[bk] = (day_iso, codes)
+
+    merged_boards: list[dict[str, Any]] = []
+    covered = 0
+    for meta in ordered_metas:
+        bk = meta["bk"]
+        prev = existing_by_bk.get(bk) or {}
+        prev_mdate = str(prev.get("member_date") or "")
+        prev_syms = [
+            str(c).upper()
+            for c in (prev.get("symbols") or [])
+            if str(c).strip()
+        ]
+        disk_hit = newest_members.get(bk)
+        if disk_hit is not None and (not prev_syms or disk_hit[0] >= prev_mdate):
+            mdate_iso, syms = disk_hit
+        else:
+            mdate_iso, syms = (prev_mdate or None), prev_syms
+        if syms:
+            covered += 1
+        merged_boards.append(
+            {
+                "bk": bk,
+                "name": meta["name"],
+                "board_type": meta["board_type"],
+                "turnover": meta["turnover"],
+                "member_date": mdate_iso,
+                "symbols": syms,
+            }
+        )
+
+    payload: dict[str, Any] = {
+        "schema_version": 1,
+        "list_date": newest_list_date,
+        "updated_at": datetime.now().isoformat(timespec="seconds"),
+        "total_boards": len(merged_boards),
+        "boards_with_members": covered,
+        "member_dirs": [d.isoformat() for d in member_dates],
+        "boards": merged_boards,
+    }
+    if merged_boards:
+        _atomic_write(_baseline_path(), payload, durable=False)
+    return payload
+
+
 def _usable_cache_dates(directory: Path, as_of: date) -> list[date]:
-    """Cache dates at or before ``as_of`` within the staleness window, newest first."""
+    """All cached dates on disk: at-or-before ``as_of`` newest first, then newer fallbacks."""
     if not directory.is_dir():
         return []
-    cutoff = as_of - timedelta(days=_MAX_CACHE_AGE_DAYS)
-    dates: list[date] = []
+    prior_or_eq: list[date] = []
+    later: list[date] = []
     for child in directory.iterdir():
         if not child.is_file() or child.suffix != ".json":
             continue
@@ -1434,14 +1795,17 @@ def _usable_cache_dates(directory: Path, as_of: date) -> list[date]:
             cached = date.fromisoformat(child.stem)
         except ValueError:
             continue
-        if cutoff <= cached <= as_of:
-            dates.append(cached)
-    dates.sort(reverse=True)
-    return dates
+        if cached <= as_of:
+            prior_or_eq.append(cached)
+        else:
+            later.append(cached)
+    prior_or_eq.sort(reverse=True)
+    later.sort()
+    return prior_or_eq + later
 
 
 def _latest_cached_board_list_entry(as_of: date) -> tuple[date, list[dict[str, Any]]] | None:
-    """Most recent cached board list at or before ``as_of`` within the staleness window."""
+    """Most recent cached board list (no 30-day eviction), falling back to baseline."""
     directory = market_pick_dir() / "boards"
     for cached in _usable_cache_dates(directory, as_of):
         path = directory / f"{cached.isoformat()}.json"
@@ -1454,11 +1818,30 @@ def _latest_cached_board_list_entry(as_of: date) -> tuple[date, list[dict[str, A
             rows = [row for row in raw if isinstance(row, dict) and row.get("bk")]
             if rows:
                 return cached, rows
+    baseline = _read_baseline()
+    if baseline is not None:
+        b_rows = [
+            {
+                "bk": str(item["bk"]).upper(),
+                "name": str(item["name"]),
+                "board_type": str(item.get("board_type") or "industry"),
+                "turnover": _as_float(item.get("turnover")),
+            }
+            for item in (baseline.get("boards") or [])
+            if isinstance(item, dict) and item.get("bk") and item.get("name")
+        ]
+        if b_rows:
+            raw_date = str(baseline.get("list_date") or "")
+            try:
+                b_date = date.fromisoformat(raw_date[:10]) if raw_date else as_of
+            except ValueError:
+                b_date = as_of
+            return b_date, b_rows
     return None
 
 
 def _latest_cached_board_list(as_of: date) -> list[dict[str, Any]] | None:
-    """Most recent prior-day board list within the staleness window, if any."""
+    """Most recent cached board list on disk, if any."""
     global _fallback_source_date
     _fallback_source_date = None
     entry = _latest_cached_board_list_entry(as_of)
@@ -1476,7 +1859,7 @@ def load_cached_members(as_of: date, bk: str) -> list[str]:
 
 
 def clist_status(as_of: date | None = None) -> dict[str, Any]:
-    """Cache-only diagnostic summary of Eastmoney clist breaker & taxonomy cache."""
+    """Cache-only diagnostic summary of Eastmoney clist breaker & local board baseline."""
     if not _trip_state_loaded:
         _load_trip_state()
     _roll_day()
@@ -1490,10 +1873,12 @@ def clist_status(as_of: date | None = None) -> dict[str, Any]:
     list_entry = _latest_cached_board_list_entry(target)
     list_date = list_entry[0].isoformat() if list_entry is not None else None
     boards = list_entry[1] if list_entry is not None else []
-    total_boards = len(boards)
+    filtered_boards = _filter_board_rows(boards) if boards else []
+    eval_boards = filtered_boards or boards
+    total_boards = len(eval_boards)
     cached_members = 0
-    if boards:
-        missing, _expired = _member_refresh_work(target, boards)
+    if eval_boards:
+        missing, _expired = _member_refresh_work(target, eval_boards)
         cached_members = max(0, total_boards - len(missing))
     coverage = round(cached_members / total_boards, 4) if total_boards else 0.0
     checkpoint = _read_bulk_checkpoint(target)
@@ -1502,6 +1887,7 @@ def clist_status(as_of: date | None = None) -> dict[str, Any]:
     )
     return {
         "clist_ready": remaining_s <= 0.0 and _probe_fails < _max_probes_per_day(),
+        "offline_ready": cached_members > 0,
         "cooldown_remaining_s": round(remaining_s, 1),
         "trip_count_today": _trip_count,
         "probe_fails_today": _probe_fails,
@@ -1527,37 +1913,116 @@ def _read_member_file(path: Path) -> list[str] | None:
     return codes or None
 
 
-def _member_cache_entry(as_of: date, bk: str) -> tuple[date, list[str]] | None:
-    """Newest cached member list for ``bk`` at or before ``as_of``.
+def _resolve_cached_members_batch(
+    as_of: date,
+    bks: list[str],
+) -> dict[str, tuple[date, list[str]]]:
+    """Resolve cached ``(member_date, symbols)`` for many BKs in one fast disk pass.
 
-    Returns the cache date with the codes so callers can apply their own TTL:
-    a member list is not date-specific data, it only becomes stale after a
-    while, and re-pulling all ~490 boards per day is what gets the IP banned.
+    Uses ``baseline_universe.json`` when its indexed member directories match the
+    on-disk ``members/`` tree and ``as_of`` is at or after the latest directory;
+    otherwise scans ``members/YYYY-MM-DD/`` once (never 1,000x ``iterdir()``).
     """
+    wanted = {str(bk).strip().upper() for bk in bks if str(bk).strip()}
+    if not wanted:
+        return {}
+
+    out: dict[str, tuple[date, list[str]]] = {}
     root = market_pick_dir() / "members"
-    if not root.is_dir():
+    prior_dirs: list[tuple[date, Path]] = []
+    later_dirs: list[tuple[date, Path]] = []
+    if root.is_dir():
+        for day_dir in root.iterdir():
+            if not day_dir.is_dir():
+                continue
+            try:
+                cached = date.fromisoformat(day_dir.name)
+            except ValueError:
+                continue
+            if cached <= as_of:
+                prior_dirs.append((cached, day_dir))
+            else:
+                later_dirs.append((cached, day_dir))
+    prior_dirs.sort(key=lambda pair: pair[0], reverse=True)
+    later_dirs.sort(key=lambda pair: pair[0])
+
+    baseline = _read_baseline()
+    # Fast path: when scanning at/after the latest member dir and baseline already
+    # consolidated the exact same set of date directories (with no same-day override
+    # directory that could have gained files after baseline was written), serve from
+    # the single baseline JSON read in ~3ms.
+    if baseline is not None and not later_dirs:
+        disk_dir_names = [d.isoformat() for d, _ in prior_dirs]
+        base_dir_names = list(baseline.get("member_dirs") or [])
+        today_dir_exists = any(d == as_of for d, _ in prior_dirs)
+        if disk_dir_names == base_dir_names and not today_dir_exists:
+            for item in baseline.get("boards") or []:
+                if not isinstance(item, dict):
+                    continue
+                bk = str(item.get("bk") or "").strip().upper()
+                if bk not in wanted:
+                    continue
+                syms = [str(c).upper() for c in (item.get("symbols") or []) if str(c).strip()]
+                if not syms:
+                    continue
+                raw_mdate = str(item.get("member_date") or baseline.get("list_date") or "")
+                try:
+                    mdate = date.fromisoformat(raw_mdate[:10]) if raw_mdate else as_of
+                except ValueError:
+                    mdate = as_of
+                out[bk] = (mdate, syms)
+            return out
+
+    remaining = set(wanted)
+    for cached_date, day_dir in prior_dirs:
+        if not remaining:
+            break
+        for bk in list(remaining):
+            fpath = day_dir / f"{bk}.json"
+            if fpath.is_file():
+                codes = _read_member_file(fpath)
+                if codes:
+                    out[bk] = (cached_date, codes)
+                    remaining.discard(bk)
+
+    if remaining and baseline is not None:
+        for item in baseline.get("boards") or []:
+            if not isinstance(item, dict):
+                continue
+            bk = str(item.get("bk") or "").strip().upper()
+            if bk not in remaining:
+                continue
+            syms = [str(c).upper() for c in (item.get("symbols") or []) if str(c).strip()]
+            if not syms:
+                continue
+            raw_mdate = str(item.get("member_date") or baseline.get("list_date") or "")
+            try:
+                mdate = date.fromisoformat(raw_mdate[:10]) if raw_mdate else as_of
+            except ValueError:
+                mdate = as_of
+            out[bk] = (mdate, syms)
+            remaining.discard(bk)
+
+    for cached_date, day_dir in later_dirs:
+        if not remaining:
+            break
+        for bk in list(remaining):
+            fpath = day_dir / f"{bk}.json"
+            if fpath.is_file():
+                codes = _read_member_file(fpath)
+                if codes:
+                    out[bk] = (cached_date, codes)
+                    remaining.discard(bk)
+
+    return out
+
+
+def _member_cache_entry(as_of: date, bk: str) -> tuple[date, list[str]] | None:
+    """Newest cached member list for ``bk`` (no 30-day eviction; baseline fallback)."""
+    bk_upper = str(bk or "").strip().upper()
+    if not bk_upper:
         return None
-    cutoff = as_of - timedelta(days=_MAX_CACHE_AGE_DAYS)
-    bk_file = f"{bk.upper()}.json"
-    candidates: list[tuple[date, Path]] = []
-    for day_dir in root.iterdir():
-        if not day_dir.is_dir():
-            continue
-        try:
-            cached = date.fromisoformat(day_dir.name)
-        except ValueError:
-            continue
-        if not (cutoff <= cached <= as_of):
-            continue
-        path = day_dir / bk_file
-        if path.is_file():
-            candidates.append((cached, path))
-    candidates.sort(key=lambda pair: pair[0], reverse=True)
-    for cached, path in candidates:
-        codes = _read_member_file(path)
-        if codes:
-            return cached, codes
-    return None
+    return _resolve_cached_members_batch(as_of, [bk_upper]).get(bk_upper)
 
 
 def _read_board_list_file(path: Path) -> list[dict[str, Any]] | None:
@@ -1612,17 +2077,20 @@ def _member_refresh_work(
     ttl = _member_ttl_days()
     missing: list[tuple[float, str]] = []
     expired: list[tuple[int, str]] = []
+    cached_map = _resolve_cached_members_batch(
+        as_of, [str(meta.get("bk") or "") for meta in boards if meta.get("bk")]
+    )
     for meta in boards:
-        bk = meta["bk"]
+        bk = str(meta["bk"]).upper()
         if _member_path(as_of, bk).is_file():
             continue
-        entry = _member_cache_entry(as_of, bk)
+        entry = cached_map.get(bk)
         if entry is None:
-            missing.append((_as_float(meta.get("turnover")), bk))
+            missing.append((_as_float(meta.get("turnover")), meta["bk"]))
             continue
         age = (as_of - entry[0]).days
         if age > ttl:
-            expired.append((age, bk))
+            expired.append((age, meta["bk"]))
     # Liquid boards first: when the quota only lets a few hundred boards through
     # per day, the ones people actually look at must not wait behind dead ones.
     missing.sort(key=lambda item: item[0], reverse=True)
@@ -1714,6 +2182,11 @@ def warm_member_cache(
         index += 1
         if pace > 0:
             time.sleep(pace)
+    if stats["filled"] or stats["bulk"]:
+        try:
+            consolidate_local_universe()
+        except Exception:  # noqa: BLE001
+            logger.debug("market-pick warm-up baseline consolidation skipped", exc_info=True)
     if stats["filled"]:
         logger.info(
             "market-pick warm-up: %d filled, %d skipped, %d failed, %d deferred "

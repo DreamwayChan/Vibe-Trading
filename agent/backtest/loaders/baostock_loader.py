@@ -10,6 +10,10 @@ Covers: A-shares (SH/SZ), does NOT cover HK/US/crypto.
 from __future__ import annotations
 
 import logging
+import socket
+import threading
+import time
+import zlib
 from typing import Dict, List, Optional
 
 import pandas as pd
@@ -17,8 +21,121 @@ import pandas as pd
 from backtest.loaders._intervals import normalize_interval, resample_ohlcv
 from backtest.loaders.base import cached_loader_fetch, validate_date_range
 from backtest.loaders.registry import register
+from backtest.loaders.source_health import is_cooling_down, record_failure, record_success
 
 logger = logging.getLogger(__name__)
+
+# BaoStock uses a process-global ``context.default_socket`` with no internal
+# synchronization, no socket timeout, and an infinite ``while True: recv()``
+# loop when the remote peer closes early (EOF -> b""). Serialize access and
+# patch ``socketutil`` with bounded timeouts + EOF detection.
+_BAOSTOCK_LOCK = threading.RLock()
+_BAOSTOCK_SOCKET_TIMEOUT_S = 10.0
+_BAOSTOCK_MSG_DEADLINE_S = 25.0
+_SOCKETUTIL_PATCHED = False
+
+
+def _close_baostock_default_socket(context_mod) -> None:
+    sock = getattr(context_mod, "default_socket", None)
+    if sock is not None:
+        try:
+            sock.close()
+        except OSError:
+            pass
+    setattr(context_mod, "default_socket", None)
+
+
+def _ensure_baostock_socket_guard(
+    timeout: float = _BAOSTOCK_SOCKET_TIMEOUT_S,
+    deadline_s: float = _BAOSTOCK_MSG_DEADLINE_S,
+) -> None:
+    """Idempotently patch ``baostock.util.socketutil`` against infinite hangs/EOF spins."""
+    global _SOCKETUTIL_PATCHED
+    if _SOCKETUTIL_PATCHED:
+        return
+
+    import baostock.common.contants as cons
+    import baostock.common.context as context
+    import baostock.util.socketutil as socketutil
+
+    def _safe_connect(self, api_key: str) -> None:
+        _close_baostock_default_socket(context)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        host = (
+            cons.BAOSTOCK_VIP_SERVER_IP
+            if str(api_key or "").startswith("bs-")
+            else cons.BAOSTOCK_SERVER_IP
+        )
+        try:
+            sock.connect((host, cons.BAOSTOCK_SERVER_PORT))
+        except OSError as exc:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            setattr(context, "default_socket", None)
+            logger.warning("baostock connect failed (%s:%s): %s", host, cons.BAOSTOCK_SERVER_PORT, exc)
+            return
+        setattr(context, "default_socket", sock)
+
+    def _safe_get_default_socket():
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        try:
+            sock.connect((cons.BAOSTOCK_SERVER_IP, cons.BAOSTOCK_SERVER_PORT))
+        except OSError as exc:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            logger.warning("baostock default socket connect failed: %s", exc)
+            return None
+        return sock
+
+    def _safe_send_msg(msg: str):
+        default_socket = getattr(context, "default_socket", None)
+        if default_socket is None:
+            return None
+        try:
+            try:
+                default_socket.settimeout(timeout)
+            except OSError:
+                pass
+            default_socket.sendall((msg + "\n").encode("utf-8"))
+            receive = bytearray()
+            started = time.monotonic()
+            while True:
+                if (time.monotonic() - started) > deadline_s:
+                    raise TimeoutError(f"baostock recv exceeded {deadline_s:.1f}s deadline")
+                chunk = default_socket.recv(8192)
+                if not chunk:
+                    raise ConnectionError("baostock server closed connection unexpectedly (EOF)")
+                receive.extend(chunk)
+                if receive.endswith(b"<![CDATA[]]>\n"):
+                    break
+
+            raw = bytes(receive)
+            head_bytes = raw[0 : cons.MESSAGE_HEADER_LENGTH]
+            head_str = head_bytes.decode("utf-8", errors="replace")
+            head_arr = head_str.split(cons.MESSAGE_SPLIT)
+            if len(head_arr) > 2 and head_arr[1] in cons.COMPRESSED_MESSAGE_TYPE_TUPLE:
+                head_inner_length = int(head_arr[2])
+                compressed = raw[
+                    cons.MESSAGE_HEADER_LENGTH : cons.MESSAGE_HEADER_LENGTH + head_inner_length
+                ]
+                body_str = zlib.decompress(compressed).decode("utf-8", errors="replace")
+                return head_str + body_str
+            return raw.decode("utf-8", errors="replace")
+        except Exception as exc:  # noqa: BLE001 — match socketutil contract (return None)
+            logger.warning("baostock socket send/recv aborted: %s", exc)
+            _close_baostock_default_socket(context)
+            return None
+
+    socketutil.SocketUtil.connect = _safe_connect
+    socketutil.get_default_socket = _safe_get_default_socket
+    socketutil.send_msg = _safe_send_msg
+    _SOCKETUTIL_PATCHED = True
 
 #: BaoStock minute frequencies.  There is no 1-minute feed and no 4-hour feed,
 #: so ``1m`` is rejected and ``4H`` is aggregated from 60-minute bars.
@@ -100,36 +217,56 @@ class DataLoader:
             return {}
 
         import baostock as bs
-        lg = bs.login()
-        if lg.error_code != "0":
-            logger.error("baostock login failed: %s", lg.error_msg)
-            return {}
+        import baostock.common.context as bs_context
 
-        result: Dict[str, pd.DataFrame] = {}
-        try:
-            for code in codes:
+        with _BAOSTOCK_LOCK:
+            _ensure_baostock_socket_guard()
+            lg = bs.login()
+            if lg.error_code != "0":
+                err = RuntimeError(f"baostock login failed ({lg.error_code}): {lg.error_msg}")
+                record_failure(self.name, err)
+                logger.error("baostock login failed: %s", lg.error_msg)
+                _close_baostock_default_socket(bs_context)
+                return {}
+
+            result: Dict[str, pd.DataFrame] = {}
+            remaining = list(codes)
+            try:
+                for index, code in enumerate(remaining):
+                    if index > 0 and is_cooling_down(self.name):
+                        skipped = len(remaining) - index
+                        logger.warning(
+                            "baostock circuit open; skipping %d remaining symbols", skipped
+                        )
+                        break
+                    try:
+                        df = cached_loader_fetch(
+                            source=self.name,
+                            symbol=code,
+                            timeframe=interval,
+                            start_date=start_date,
+                            end_date=end_date,
+                            fields=None,
+                            fetch=lambda code=code: self._fetch_one(
+                                bs, code, start_date, end_date, frequency
+                            ),
+                        )
+                        if df is not None and not df.empty:
+                            if interval == "4H":
+                                df = resample_ohlcv(df, "4H", symbol=code)
+                            result[code] = df
+                            record_success(self.name)
+                    except Exception as exc:
+                        record_failure(self.name, exc)
+                        logger.warning("baostock failed for %s: %s", code, exc)
+            finally:
                 try:
-                    df = cached_loader_fetch(
-                        source=self.name,
-                        symbol=code,
-                        timeframe=interval,
-                        start_date=start_date,
-                        end_date=end_date,
-                        fields=None,
-                        fetch=lambda code=code: self._fetch_one(
-                            bs, code, start_date, end_date, frequency
-                        ),
-                    )
-                    if df is not None and not df.empty:
-                        if interval == "4H":
-                            df = resample_ohlcv(df, "4H", symbol=code)
-                        result[code] = df
-                except Exception as exc:
-                    logger.warning("baostock failed for %s: %s", code, exc)
-        finally:
-            bs.logout()
+                    if getattr(bs_context, "default_socket", None) is not None:
+                        bs.logout()
+                finally:
+                    _close_baostock_default_socket(bs_context)
 
-        return result
+            return result
 
     def _fetch_one(
         self, bs, code: str, start_date: str, end_date: str, frequency: str = "d",
@@ -165,6 +302,13 @@ class DataLoader:
         )
 
         if rs.error_code != "0":
+            import types
+
+            if isinstance(bs, types.ModuleType):
+                import baostock.common.context as bs_context
+
+                if getattr(bs_context, "default_socket", None) is None:
+                    raise ConnectionError(f"baostock transport error for {code}: {rs.error_msg}")
             logger.warning("baostock query failed for %s: %s", code, rs.error_msg)
             return None
 

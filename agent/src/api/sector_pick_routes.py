@@ -5,10 +5,12 @@ Mounted by ``agent/api_server.py`` via ``register_sector_pick_routes(app)``.
 
 from __future__ import annotations
 
+import asyncio
+from datetime import date, datetime, timezone
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Body, Depends, FastAPI, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from src.monitor.models import HoldingRow
@@ -21,9 +23,12 @@ from src.sector_pick.store import (
     commit_scan_result,
     list_history_series,
     list_snapshot_summaries,
+    list_wind_snapshot_summaries,
     load_day_snapshot,
     load_state,
+    load_wind_snapshot,
     save_state,
+    save_wind_snapshot,
 )
 from src.process.attach import clip_holdings
 
@@ -179,6 +184,12 @@ class ScanSectorPickRequest(BaseModel):
     enabled_keys: Optional[List[str]] = None
 
 
+class WindCardsRequest(BaseModel):
+    keys: Optional[List[str]] = None
+    as_of: Optional[str] = None
+    refresh: bool = False
+
+
 class HoldingsPreviewRequest(BaseModel):
     key: str = Field(..., description="Catalog key whose signal_engine holdings to load")
 
@@ -247,7 +258,7 @@ def register_sector_pick_routes(
         dependencies=[Depends(require_auth)],
     )
     async def get_sector_pick() -> SectorPickResponse:
-        return _to_response(load_state())
+        return await asyncio.to_thread(lambda: _to_response(load_state()))
 
     @app.put(
         "/sector-pick",
@@ -259,10 +270,14 @@ def register_sector_pick_routes(
             keys = validate_enabled_keys(body.enabled_keys)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        state = load_state()
-        state.enabled_keys = keys
-        save_state(state)
-        return _to_response(state)
+
+        def _update_sync() -> SectorPickResponse:
+            state = load_state()
+            state.enabled_keys = keys
+            save_state(state)
+            return _to_response(state)
+
+        return await asyncio.to_thread(_update_sync)
 
     @app.post(
         "/sector-pick/scan",
@@ -272,13 +287,17 @@ def register_sector_pick_routes(
     async def post_sector_pick_scan(
         body: ScanSectorPickRequest = ScanSectorPickRequest(),
     ) -> SectorPickResponse:
-        state = load_state()
+        validated_keys: Optional[List[str]] = None
         if body.enabled_keys is not None:
             try:
-                state.enabled_keys = validate_enabled_keys(body.enabled_keys)
+                validated_keys = validate_enabled_keys(body.enabled_keys)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
-        try:
+
+        def _scan_sync() -> SectorPickResponse:
+            state = load_state()
+            if validated_keys is not None:
+                state.enabled_keys = validated_keys
             incoming = ThemeLock.from_dict(state.theme_lock)
             scanned = run_sector_pick_scan(state.enabled_keys, theme_lock=incoming)
             state.result = commit_scan_result(scanned)
@@ -289,6 +308,11 @@ def register_sector_pick_routes(
                 challenger_days=int(state.result.challenger_days or 0),
                 challenger_as_of=state.result.challenger_as_of,
             ).to_dict()
+            save_state(state)
+            return _to_response(state)
+
+        try:
+            return await asyncio.to_thread(_scan_sync)
         except SectorPickError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:  # noqa: BLE001
@@ -296,29 +320,146 @@ def register_sector_pick_routes(
             raise HTTPException(
                 status_code=500, detail=f"sector-pick scan failed: {exc}"
             ) from exc
-        save_state(state)
-        return _to_response(state)
 
     @app.post(
         "/sector-pick/wind-cards",
         dependencies=[Depends(require_auth)],
     )
     async def post_sector_pick_wind_cards(
-        keys: Optional[List[str]] = None,
+        body: Optional[Union[List[str], WindCardsRequest]] = Body(default=None),
+        as_of: Optional[str] = Query(default=None, description="Optional historical YYYY-MM-DD date"),
     ) -> Dict[str, Any]:
-        """Research-only: wind-gated, T+1 long-only factor cards per sector."""
+        """Research-only: wind-gated, T+1 long-only factor cards per sector (supports historical as_of)."""
         from src.sector_pick.wind_scan import run_wind_cards
 
-        if keys:
+        req_keys: Optional[List[str]] = None
+        req_as_of: Optional[str] = as_of
+        refresh = False
+        if isinstance(body, list):
+            req_keys = body
+        elif isinstance(body, WindCardsRequest):
+            req_keys = body.keys
+            if body.as_of:
+                req_as_of = body.as_of
+            refresh = bool(body.refresh)
+
+        if req_keys:
             try:
-                keys = validate_enabled_keys(keys)
+                req_keys = validate_enabled_keys(req_keys)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        target_date: Optional[date] = None
+        if req_as_of:
+            try:
+                target_date = date.fromisoformat(str(req_as_of).strip()[:10])
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"invalid as_of date: {req_as_of!r}") from exc
+
+        def _wind_cards_sync() -> Dict[str, Any]:
+            # Fast-serve cached historical snapshot when not refreshing and all requested keys are covered
+            if target_date is not None and not refresh:
+                cached = load_wind_snapshot(target_date.isoformat())
+                if isinstance(cached, dict) and isinstance(cached.get("sectors"), list):
+                    cached_rows = cached["sectors"]
+                    cached_keys = {str(r.get("sector") or "") for r in cached_rows if isinstance(r, dict)}
+                    wanted = set(req_keys) if req_keys else {r.key for r in CATALOG}
+                    if wanted.issubset(cached_keys):
+                        filtered = [r for r in cached_rows if str(r.get("sector") or "") in wanted]
+                        return {
+                            "as_of": str(cached.get("as_of") or target_date.isoformat()),
+                            "scanned_at": str(cached.get("scanned_at") or ""),
+                            "cached": True,
+                            "sectors": filtered,
+                            "history": list_wind_snapshot_summaries(limit=30),
+                        }
+
+            if target_date is not None:
+                sectors = run_wind_cards(req_keys, as_of=target_date)
+            else:
+                sectors = run_wind_cards(req_keys)
+
+            bar_dates = [
+                str((r.get("wind") or {}).get("as_of") or "")
+                for r in sectors
+                if isinstance(r, dict) and (r.get("wind") or {}).get("as_of")
+            ]
+            effective_as_of = (
+                max(bar_dates)
+                if bar_dates
+                else (target_date.isoformat() if target_date else date.today().isoformat())
+            )
+            scanned_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+            # Merge with existing snapshot on disk so partial-key scans do not erase other sectors
+            merged_sectors = list(sectors)
+            existing_snap = load_wind_snapshot(effective_as_of)
+            if isinstance(existing_snap, dict) and isinstance(existing_snap.get("sectors"), list):
+                new_by_k = {str(r.get("sector") or ""): r for r in sectors if isinstance(r, dict)}
+                merged_map = {
+                    str(r.get("sector") or ""): r
+                    for r in existing_snap["sectors"]
+                    if isinstance(r, dict) and r.get("sector")
+                }
+                merged_map.update(new_by_k)
+                order = [r.key for r in CATALOG]
+                merged_sectors = [merged_map[k] for k in order if k in merged_map]
+
+            snap_payload = {
+                "as_of": effective_as_of,
+                "scanned_at": scanned_at,
+                "sectors": merged_sectors,
+            }
+            try:
+                save_wind_snapshot(effective_as_of, snap_payload)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("save_wind_snapshot failed for %s: %s", effective_as_of, exc)
+
+            return {
+                "as_of": effective_as_of,
+                "scanned_at": scanned_at,
+                "cached": False,
+                "sectors": sectors,
+                "history": list_wind_snapshot_summaries(limit=30),
+            }
+
         try:
-            return {"sectors": run_wind_cards(keys)}
+            return await asyncio.to_thread(_wind_cards_sync)
         except Exception as exc:  # noqa: BLE001
             logger.exception("wind-cards failed")
             raise HTTPException(status_code=500, detail=f"wind-cards failed: {exc}") from exc
+
+    @app.get(
+        "/sector-pick/wind-history",
+        dependencies=[Depends(require_auth)],
+    )
+    async def get_sector_pick_wind_history(
+        limit: int = Query(30, ge=1, le=366),
+    ) -> List[Dict[str, Any]]:
+        return list_wind_snapshot_summaries(limit=limit)
+
+    @app.get(
+        "/sector-pick/wind-history/{as_of}",
+        dependencies=[Depends(require_auth)],
+    )
+    async def get_sector_pick_wind_history_day(
+        as_of: str,
+        keys: Optional[List[str]] = Query(default=None),
+    ) -> Dict[str, Any]:
+        snap = load_wind_snapshot(as_of)
+        if snap is None:
+            raise HTTPException(status_code=404, detail=f"no wind snapshot for {as_of}")
+        rows = snap.get("sectors") or []
+        if keys:
+            wanted = set(keys)
+            rows = [r for r in rows if isinstance(r, dict) and str(r.get("sector") or "") in wanted]
+        return {
+            "as_of": str(snap.get("as_of") or as_of),
+            "scanned_at": str(snap.get("scanned_at") or ""),
+            "cached": True,
+            "sectors": rows,
+            "history": list_wind_snapshot_summaries(limit=30),
+        }
 
     @app.get(
         "/sector-pick/history",
@@ -365,14 +506,31 @@ def register_sector_pick_routes(
         key = str(body.key or "").strip()
         if recipe_by_key(key) is None:
             raise HTTPException(status_code=400, detail=f"unknown sector key: {key!r}")
-        state = load_state()
-        if state.result is None:
-            raise HTTPException(
-                status_code=400,
-                detail="scan sectors first before previewing holdings",
-            )
-        try:
+
+        def _holdings_sync() -> SectorPickResponse:
+            state = load_state()
+            if state.result is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="scan sectors first before previewing holdings",
+                )
             holdings, ops, run_id, provisional = load_sector_holdings(key)
+            state.result.holdings = holdings
+            state.result.ops = ops
+            state.result.holdings_key = key
+            state.result.holdings_run_id = run_id
+            state.result.provisional = provisional
+            for row in state.result.sectors:
+                if row.key == key:
+                    stamp_book(row, holdings)
+                    break
+            save_state(state)
+            return _to_response(state)
+
+        try:
+            return await asyncio.to_thread(_holdings_sync)
+        except HTTPException:
+            raise
         except SectorPickError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:  # noqa: BLE001
@@ -380,14 +538,3 @@ def register_sector_pick_routes(
             raise HTTPException(
                 status_code=500, detail=f"holdings preview failed: {exc}"
             ) from exc
-        state.result.holdings = holdings
-        state.result.ops = ops
-        state.result.holdings_key = key
-        state.result.holdings_run_id = run_id
-        state.result.provisional = provisional
-        for row in state.result.sectors:
-            if row.key == key:
-                stamp_book(row, holdings)
-                break
-        save_state(state)
-        return _to_response(state)

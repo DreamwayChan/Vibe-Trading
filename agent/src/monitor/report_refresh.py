@@ -211,7 +211,7 @@ def refresh_bound_run_report(
     try:
         raw = backtest(str(run_dir))
         payload = json.loads(raw) if isinstance(raw, str) else dict(raw or {})
-    except Exception as exc:  # noqa: BLE001 — fail-soft for the scan path
+    except (Exception, SystemExit) as exc:  # noqa: BLE001 — fail-soft (BaseEngine may call sys.exit)
         logger.warning("monitor report refresh backtest failed for %s: %s", rid, exc)
         _write_refresh_stamp(
             run_dir,
@@ -443,10 +443,10 @@ def _run_bound_backtest(run_dir: str, *, runs_root: Path | None = None) -> str:
             run_path,
             bars_per_year=bars_per_year,
         )
-    except Exception as exc:  # noqa: BLE001
+    except (Exception, SystemExit) as exc:  # noqa: BLE001 — BaseEngine calls sys.exit(1) on empty data/signals
         logger.exception("monitor report refresh in-process backtest failed")
         return json.dumps(
-            {"status": "error", "error": str(exc), "data": data_meta},
+            {"status": "error", "error": f"{type(exc).__name__}: {exc}", "data": data_meta},
             ensure_ascii=False,
         )
 

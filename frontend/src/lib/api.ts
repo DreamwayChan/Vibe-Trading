@@ -310,6 +310,7 @@ export const api = {
       refresh_report?: boolean;
       preserve_active?: boolean;
       with_market_pick?: boolean;
+      with_microstructure?: boolean;
       settle_paper_book?: boolean;
     } = {},
   ) =>
@@ -343,11 +344,27 @@ export const api = {
     );
   },
   getSectorPick: () => request<SectorPickBoard>(`/sector-pick`),
-  getSectorWindCards: (keys?: string[]) =>
+  getSectorWindCards: (keys?: string[], asOf?: string, refresh?: boolean) =>
     request<SectorWindCardsResponse>(`/sector-pick/wind-cards`, {
       method: "POST",
-      body: JSON.stringify(keys && keys.length ? keys : null),
+      body: JSON.stringify(
+        asOf || refresh
+          ? { keys: keys && keys.length ? keys : null, as_of: asOf || null, refresh: Boolean(refresh) }
+          : keys && keys.length
+            ? keys
+            : null,
+      ),
     }),
+  listSectorWindHistory: (limit = 30) =>
+    request<SectorWindHistorySummary[]>(`/sector-pick/wind-history?limit=${limit}`),
+  getSectorWindHistoryDay: (asOf: string, keys?: string[]) => {
+    const params = new URLSearchParams();
+    if (keys && keys.length) {
+      for (const k of keys) params.append("keys", k);
+    }
+    const qs = params.toString() ? `?${params.toString()}` : "";
+    return request<SectorWindCardsResponse>(`/sector-pick/wind-history/${encodeURIComponent(asOf)}${qs}`);
+  },
   updateSectorPick: (body: { enabled_keys: string[] }) =>
     request<SectorPickBoard>(`/sector-pick`, {
       method: "PUT",
@@ -1107,8 +1124,14 @@ export interface BreadthSnapshotData {
   above_ma20_ratio?: number | null;
   limit_up_count?: number;
   limit_down_count?: number;
+  broken_board_rate?: number | null;
+  max_streak?: number | null;
   prev_limit_up_premium?: number | null;
   volume_ma20_ratio?: number | null;
+  top5pct_amount_share?: number | null;
+  crowding_pctl_60d?: number | null;
+  cycle_phase?: "freezing" | "warming" | "climax" | "divergence" | "ebbing" | "neutral" | string;
+  huddle_state?: "huddle_active" | "bear_huddle" | "scattered" | "huddle_collapse" | "neutral" | string;
   state: "warm" | "neutral" | "cold" | string;
   stance_cap: "full" | "half_watch" | "none" | string;
   score: number;
@@ -1131,8 +1154,59 @@ export interface MonitorConvictionItem {
   board_name?: string | null;
   board_rank?: number | null;
   bias_ma20?: number | null;
+  micro_baseline?: string | null;
   evidence: string[];
   cautions: string[];
+}
+
+export interface PoolWindVanguard {
+  symbol: string;
+  name?: string;
+  date: string;
+  role: "ignition" | "retreat" | string;
+  seat_structure: string;
+  seat_label: string;
+  billboard_net: number;
+  inst_net: number;
+  lhasa_buy_ratio: number;
+  pct_chg?: number | null;
+  hot_rank?: number | null;
+}
+
+export interface PoolAmbushCandidate {
+  symbol: string;
+  name?: string;
+  anchor_date: string;
+  seat_structure: string;
+  seat_label: string;
+  inst_net: number;
+  billboard_net: number;
+  days_since: number;
+  vol_ratio?: number | null;
+  bias_ma20?: number | null;
+  ret_since_anchor?: number | null;
+  stage: "ready_ambush" | "cooling" | "extended" | string;
+  stage_label: string;
+}
+
+export interface PoolHotHit {
+  symbol: string;
+  name?: string;
+  rank: number;
+  pct_chg?: number | null;
+}
+
+export interface PoolMicrostructureData {
+  as_of: string;
+  pool_size: number;
+  pool_mood: "igniting" | "retreating" | "balanced" | "quiet" | string;
+  ignition_count_10d: number;
+  retreat_count_10d: number;
+  ready_ambush_count: number;
+  summary: string;
+  vanguards: PoolWindVanguard[];
+  ambush_queue: PoolAmbushCandidate[];
+  hot_pool_hits?: PoolHotHit[];
 }
 
 export interface MonitorConvictionSummary {
@@ -1141,7 +1215,9 @@ export interface MonitorConvictionSummary {
   focus_symbols: string[];
   stance: string;
   headline: string;
+  climate_veto?: string | null;
   breadth?: BreadthSnapshotData | null;
+  pool_microstructure?: PoolMicrostructureData | null;
   items: MonitorConvictionItem[];
 }
 
@@ -1155,6 +1231,7 @@ export interface PlannedOrderRow {
     | "hold_external"
     | "slot_full_watch"
     | "skip_small_delta"
+    | "climate_wait_watch"
     | string;
   title: string;
   ref_close: number;
@@ -1728,13 +1805,55 @@ export interface SectorWindValidation {
   passed: boolean;
 }
 
+export interface SectorSpatialLeader {
+  symbol?: string | null;
+  max_streak?: number;
+  effective_height?: number;
+  anchor_state?: "strong_leader" | "single_spark" | "leader_nuclear" | "no_leader" | string;
+  broken_board_rate?: number | null;
+}
+
+export interface SectorCoreArmyItem {
+  symbol: string;
+  role?: string;
+  ret_20d?: number | null;
+  core_score?: number | null;
+}
+
+export interface SectorWindTimelinePoint {
+  date: string;
+  state: string;
+  score: number | null;
+  ret_1d?: number | null;
+}
+
+export interface SectorWindTransition {
+  date: string;
+  state: string;
+  score: number | null;
+  score_delta: number | null;
+}
+
 export interface SectorWindInfo {
   status?: string;
+  as_of?: string;
   state?: string;
   score?: number | null;
   members?: number;
   actionable?: boolean;
   validation?: SectorWindValidation;
+  spatial_leader?: SectorSpatialLeader | null;
+  leader_hierarchy?: {
+    spatial_leader?: SectorSpatialLeader | null;
+    core_army?: SectorCoreArmyItem[];
+    spillover?: { passed?: boolean; ic?: number | null; leader_top_hit?: number | null } | null;
+  } | null;
+  timeline?: SectorWindTimelinePoint[];
+  transitions?: {
+    prev_5d?: SectorWindTransition;
+    prev_10d?: SectorWindTransition;
+    prev_20d?: SectorWindTransition;
+  };
   research_only?: boolean;
   tradable?: boolean;
   block_reason?: string;
@@ -1762,6 +1881,8 @@ export interface SectorFactorCard {
 
 export interface SectorWindSector {
   sector: string;
+  sector_name?: string;
+  panel?: string;
   status?: string;
   error?: string;
   reason?: string;
@@ -1772,8 +1893,23 @@ export interface SectorWindSector {
   cards: SectorFactorCard[];
 }
 
+export interface SectorWindHistorySummary {
+  as_of: string;
+  scanned_at?: string;
+  sector_count: number;
+  main_count: number;
+  launch_count: number;
+  fade_count: number;
+  top_sector?: string | null;
+  top_score?: number | null;
+}
+
 export interface SectorWindCardsResponse {
+  as_of?: string;
+  scanned_at?: string;
+  cached?: boolean;
   sectors: SectorWindSector[];
+  history?: SectorWindHistorySummary[];
 }
 
 export interface SectorPickBoard {
@@ -1850,14 +1986,26 @@ export interface MarketPickBreadth {
   above_ma20_ratio?: number | null;
   limit_up_count?: number;
   limit_down_count?: number;
+  broken_board_rate?: number | null;
+  max_streak?: number | null;
   prev_limit_up_count?: number;
   prev_limit_up_premium?: number | null;
   volume_ma20_ratio?: number | null;
+  top5pct_amount_share?: number | null;
+  crowding_pctl_60d?: number | null;
+  cycle_phase?: string;
+  huddle_state?: string;
   median_return?: number | null;
   state: "warm" | "neutral" | "cold" | string;
   stance_cap: "full" | "half_watch" | "none" | string;
   score?: number;
   summary?: string;
+}
+
+export interface RealtimeIndustryCrowding {
+  top3_industry_amount_share?: number | null;
+  industry_limit_up_hhi?: number | null;
+  top3_industries?: string[];
 }
 
 export interface MarketPickResult {
@@ -1887,12 +2035,14 @@ export interface MarketPickResult {
   boards: MarketPickBoardScore[];
   horizons?: IndexHorizons | null;
   breadth?: MarketPickBreadth | null;
+  realtime_industry_crowding?: RealtimeIndustryCrowding | null;
 }
 
 export interface MarketPickStatus {
   scanning: boolean;
   warm_running: boolean;
   clist_ready: boolean;
+  offline_ready?: boolean;
   cooldown_remaining_s: number;
   trip_count_today: number;
   probe_fails_today: number;

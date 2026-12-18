@@ -131,6 +131,7 @@ def assemble_symbol_context(
         "board_tradable_reasons": list(config.tradable_reasons),
         "decision": config.decision.to_dict() if config.decision is not None else None,
         "breadth": conv_summary.breadth,
+        "pool_microstructure": conv_summary.pool_microstructure,
         "conviction_headline": conv_summary.headline,
         "conviction_item": conv_item,
         "trade_plan_row": plan_row,
@@ -243,6 +244,9 @@ def _build_rule_advisory(
     elif plan_action == "hold_keep" and not vetoed:
         verdict = "probe_small"
         verdict_label = "策略在持 · 守止损保护位续持"
+    elif plan_action == "climate_wait_watch":
+        verdict = "wait_skip"
+        verdict_label = "大盘气候禁开 · 仅作右侧观察锚"
     elif vetoed or stars < 2.8:
         verdict = "wait_skip"
         verdict_label = "建议放弃 · 空仓/观望休息"
@@ -271,6 +275,17 @@ def _build_rule_advisory(
         playbook.append(
             f"【纪律底线】若 {exec_session} 盘中有效跌破 ¥{stop_px:.2f} 且无法收回，无条件执行止损离场。"
         )
+    elif plan_action == "climate_wait_watch":
+        low_px = float(plan.get("ideal_buy_low") or 0.0)
+        high_px = float(plan.get("ideal_buy_high") or 0.0)
+        stop_px = float(plan.get("stop_price") or 0.0)
+        playbook.append(
+            f"【气候禁开纪律】大盘中长期偏空/退潮冰点，{exec_session} 实盘严禁挂新买单（0 股），守住现金避险。"
+        )
+        if low_px > 0 and stop_px > 0:
+            playbook.append(
+                f"【右侧观察锚】记录理想支撑带 ¥{low_px:.2f}~¥{high_px:.2f} 与结构防守位 ¥{stop_px:.2f}，待大盘气候转暖后再评估进场。"
+            )
     elif plan.get("ideal_buy_low") and plan.get("stop_price"):
         low_px = float(plan["ideal_buy_low"])
         high_px = float(plan["ideal_buy_high"])

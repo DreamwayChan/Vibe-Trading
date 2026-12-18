@@ -238,4 +238,201 @@ describe("PersonalCopilotPanel", () => {
     expect(screen.getByText("100 / 100 股")).toBeInTheDocument();
     expect(screen.getByText(/今日盘中T\+1锁仓 \(0可卖\)/)).toBeInTheDocument();
   });
+
+  it("renders 4-pillar microstructure cycle/huddle pills and veto/boost radar strip", async () => {
+    render(
+      <PersonalCopilotPanel
+        runId="run_dt1"
+        conviction={{
+          as_of: "2026-12-17",
+          max_focus: 3,
+          focus_symbols: ["688981.SH"],
+          stance: "selective",
+          headline: "市场分化期精选聚焦：仅关注前 1 只共振标的（688981.SH）。",
+          breadth: {
+            as_of: "2026-12-17",
+            sample_size: 5100,
+            sufficient_sample: true,
+            state: "neutral",
+            stance_cap: "half_watch",
+            cycle_phase: "warming",
+            huddle_state: "bear_huddle",
+            max_streak: 5,
+            crowding_pctl_60d: 0.88,
+            score: 0.56,
+            summary: "周期[试错回暖] · 结构[弱市防守抱团]",
+          },
+          items: [
+            {
+              symbol: "688981.SH",
+              action: "buy",
+              stars: 4.4,
+              tier: "focus",
+              is_focus: true,
+              vetoed: false,
+              veto_reasons: [],
+              climate_score: 0.7,
+              sector_score: 0.9,
+              setup_score: 0.9,
+              track_score: 0.9,
+              safety_score: 1.0,
+              evidence: ["龙虎榜机构席位净锁仓(2026-12-16, 机构净买+5336万)"],
+              cautions: [],
+            },
+            {
+              symbol: "000158.SZ",
+              action: "buy",
+              stars: 1.8,
+              tier: "avoid",
+              is_focus: false,
+              vetoed: true,
+              veto_reasons: ["人气过热与散户接盘退潮共振"],
+              climate_score: 0.7,
+              sector_score: 0.6,
+              setup_score: 0.5,
+              track_score: 0.5,
+              safety_score: 0.0,
+              evidence: [],
+              cautions: [],
+            },
+          ],
+        }}
+        onBoardUpdated={vi.fn()}
+        onFillJournalDraft={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("周期·试错回暖")).toBeInTheDocument();
+    expect(screen.getByText("弱市防守抱团")).toBeInTheDocument();
+    expect(screen.getByText("空间最高 5 连板")).toBeInTheDocument();
+    expect(screen.getByText("抱团分位 88%")).toBeInTheDocument();
+    expect(screen.getByTestId("microstructure-radar-strip")).toBeInTheDocument();
+    expect(screen.getByText(/龙虎榜机构席位净锁仓/)).toBeInTheDocument();
+    expect(screen.getByText(/人气过热与散户接盘退潮共振/)).toBeInTheDocument();
+  });
+
+  it("renders full-pool wind sentinel, 25d second-wave ambush queue, micro baseline, and climate_wait_watch anchor", async () => {
+    render(
+      <PersonalCopilotPanel
+        runId="run_domsub80"
+        conviction={{
+          as_of: "2026-12-18",
+          max_focus: 3,
+          focus_symbols: ["600862.SH"],
+          stance: "defensive",
+          climate_veto: "market_bear",
+          headline: "大盘中长期偏空：今日不新开仓，守住现金等右侧信号。",
+          pool_microstructure: {
+            as_of: "2026-12-18",
+            pool_size: 80,
+            pool_mood: "retreating",
+            ignition_count_10d: 1,
+            retreat_count_10d: 3,
+            ready_ambush_count: 1,
+            summary: "全池 80 股扫描（高位风向标退潮预警）：近10日点火先锋 1 只 / 高位派发退潮 3 只",
+            vanguards: [
+              {
+                symbol: "000158.SZ",
+                name: "常山北明",
+                date: "2026-12-17",
+                role: "retreat",
+                seat_structure: "retail_takeover",
+                seat_label: "拉萨散户团接盘派发",
+                billboard_net: -323000000,
+                inst_net: -120000000,
+                lhasa_buy_ratio: 0.7,
+                pct_chg: -9.86,
+                hot_rank: 2,
+              },
+            ],
+            ambush_queue: [
+              {
+                symbol: "300666.SZ",
+                name: "江丰电子",
+                anchor_date: "2026-12-08",
+                seat_structure: "inst_accumulation",
+                seat_label: "机构净买锁仓",
+                inst_net: 251000000,
+                billboard_net: 210000000,
+                days_since: 8,
+                vol_ratio: 0.62,
+                bias_ma20: 0.015,
+                ret_since_anchor: -0.032,
+                stage: "ready_ambush",
+                stage_label: "回踩就位 · 二波击球区",
+              },
+            ],
+          },
+          items: [
+            {
+              symbol: "600862.SH",
+              action: "hold",
+              stars: 3.7,
+              tier: "focus",
+              is_focus: true,
+              vetoed: false,
+              veto_reasons: [],
+              climate_score: 0.0,
+              sector_score: 1.0,
+              setup_score: 0.9,
+              track_score: 0.85,
+              safety_score: 1.0,
+              board_name: "航天航空",
+              micro_baseline: "近15日无龙虎榜 · 距异动线 +20.3%(安全) · 未进人气Top100 · 量比0.46x(缩量安静)",
+              evidence: ["中期向上、回踩MA20支撑带"],
+              cautions: ["沪深300 中长期偏空，大盘气候否决新开仓"],
+            },
+          ],
+        }}
+        tradePlan={{
+          as_of: "2026-12-18",
+          exec_session: "2026-12-21",
+          total_capital: 200000,
+          effective_cash: 200000,
+          max_positions: 3,
+          held_count: 0,
+          slots_available: 3,
+          max_stop_loss_pct: 0.1,
+          risk_per_trade_pct: 0.015,
+          summary_note: "次日（2026-12-21）计划：大盘气候偏空否决新开仓，守住现金观望（仅保留 1 只右侧观察锚）。",
+          position_actions: [],
+          entry_plans: [
+            {
+              symbol: "600862.SH",
+              action: "climate_wait_watch",
+              title: "气候偏空暂缓新开 · 右侧观察锚",
+              ref_close: 24.48,
+              planned_shares: 0,
+              planned_amount: 0,
+              capital_weight: 0,
+              ideal_buy_low: 24.11,
+              ideal_buy_high: 24.85,
+              chase_stop_above: 25.05,
+              stop_price: 23.16,
+              stop_distance_pct: 0.0539,
+              held_shares: 0,
+              sellable_shares: 0,
+              stars: 3.7,
+              board_name: "航天航空",
+              broker_tip: "【2026-12-21 气候禁开纪律】沪深300中长期偏空否决新开仓，实盘严禁挂新买单（0 股）",
+              reason: "中期向上、回踩MA20支撑带",
+              warnings: ["沪深300 中长期偏空，大盘气候否决新开仓"],
+            },
+          ],
+        }}
+        onBoardUpdated={vi.fn()}
+        onFillJournalDraft={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId("pool-microstructure-radar")).toBeInTheDocument();
+    expect(screen.getByText("高位风向标退潮预警")).toBeInTheDocument();
+    expect(screen.getByText("常山北明")).toBeInTheDocument();
+    expect(screen.getByText("人气#2")).toBeInTheDocument();
+    expect(screen.getByText("江丰电子")).toBeInTheDocument();
+    expect(screen.getByText("回踩就位 · 二波击球区")).toBeInTheDocument();
+    expect(screen.getByTestId("micro-baseline-600862.SH")).toHaveTextContent("近15日无龙虎榜");
+    expect(screen.getByText("气候偏空暂缓新开 · 右侧观察锚")).toBeInTheDocument();
+    expect(screen.getByText("0 股 · 暂缓新开")).toBeInTheDocument();
+  });
 });

@@ -20,6 +20,12 @@ from typing import Any
 
 from backtest.loaders import eastmoney_client
 from src.agent.tools import BaseTool
+from src.data.dragon_tiger import (
+    SEAT_TYPE_LABELS,
+    classify_seat,
+    load_dragon_tiger_from_lake,
+    summarize_seat_rows,
+)
 from src.tools import tushare_fallbacks
 
 logger = logging.getLogger(__name__)
@@ -27,7 +33,8 @@ logger = logging.getLogger(__name__)
 # Eastmoney datacenter report endpoint and the two report names this tool reads.
 _DATACENTER_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
 _APPEARANCE_REPORT = "RPT_DAILYBILLBOARD_DETAILS"
-_SEAT_REPORT = "RPT_BILLBOARD_TRADEDETAIL"
+_SEAT_BUY_REPORT = "RPT_BILLBOARD_DAILYDETAILSBUY"
+_SEAT_SELL_REPORT = "RPT_BILLBOARD_DAILYDETAILSSELL"
 
 # Per-symbol caps so a wide market day never returns an unbounded payload.
 _MAX_APPEARANCES = 200
@@ -141,8 +148,12 @@ def _seat_row(raw: dict[str, Any]) -> dict[str, Any]:
     Returns:
         A flat dict describing one brokerage seat's buy/sell footprint.
     """
+    seat_name = raw.get("OPERATEDEPT_NAME")
+    st = classify_seat(seat_name)
     return {
-        "seat": raw.get("OPERATEDEPT_NAME"),
+        "seat": seat_name,
+        "seat_type": st,
+        "seat_type_label": SEAT_TYPE_LABELS.get(st, st),
         "side": raw.get("SIDE"),
         "buy": raw.get("BUY"),
         "sell": raw.get("SELL"),
@@ -178,6 +189,13 @@ class DragonTigerTool(BaseTool):
                     "date; supply it to also fetch that security's seat detail."
                 ),
             },
+            "use_lake": {
+                "type": "boolean",
+                "description": (
+                    "When true, read deduplicated seat-structure records from the "
+                    "local 'dragon_tiger' lake dataset first before hitting HTTP."
+                ),
+            },
         },
         "required": ["date"],
     }
@@ -204,6 +222,14 @@ class DragonTigerTool(BaseTool):
 
         code_arg = kwargs.get("code")
         code = _bare_code(code_arg) if isinstance(code_arg, str) and code_arg.strip() else None
+
+        if bool(kwargs.get("use_lake")):
+            lake_data = self._collect_from_lake(trade_date, code)
+            if lake_data is not None:
+                return json.dumps(
+                    {"ok": True, "market": "a_share", "source": "lake", "data": lake_data},
+                    ensure_ascii=False,
+                )
 
         try:
             data = self._collect(trade_date, code)
@@ -261,14 +287,94 @@ class DragonTigerTool(BaseTool):
         }
         if code:
             data["code"] = code
-            seats_raw = _fetch_report(
-                _SEAT_REPORT,
-                filter_expr=f"(TRADE_DATE='{trade_date}')(SECURITY_CODE=\"{code}\")",
-                sort_columns="NET",
+            seat_filter = f"(TRADE_DATE='{trade_date}')(SECURITY_CODE=\"{code}\")"
+            buy_raw = _fetch_report(
+                _SEAT_BUY_REPORT,
+                filter_expr=seat_filter,
+                sort_columns="BUY",
                 sort_types="-1",
             )
+            if buy_raw and all("SIDE" in r for r in buy_raw):
+                seats_raw = buy_raw
+            else:
+                for r in buy_raw:
+                    r.setdefault("SIDE", "BUY")
+                sell_raw = _fetch_report(
+                    _SEAT_SELL_REPORT,
+                    filter_expr=seat_filter,
+                    sort_columns="SELL",
+                    sort_types="-1",
+                )
+                for r in sell_raw:
+                    r.setdefault("SIDE", "SELL")
+                seats_raw = buy_raw + sell_raw
             data["seats"] = [_seat_row(r) for r in seats_raw[:_MAX_SEATS]]
+            primary_app = next((a for a in appearances if str(a.get("code") or "") == code), {})
+            data["seat_summary"] = summarize_seat_rows(
+                seats_raw,
+                billboard_buy=float(primary_app.get("buy_amount") or 0.0),
+                billboard_sell=float(primary_app.get("sell_amount") or 0.0),
+                billboard_net=(
+                    float(primary_app["net_buy"])
+                    if primary_app.get("net_buy") is not None
+                    else None
+                ),
+            )
         return data
+
+    @staticmethod
+    def _collect_from_lake(trade_date: str, code: str | None) -> dict[str, Any] | None:
+        """Read pre-aggregated Dragon-Tiger records from the local lake when available."""
+        df = load_dragon_tiger_from_lake(
+            symbols=[code] if code else None,
+            start=trade_date,
+            end=trade_date,
+        )
+        if df.empty:
+            return None
+        appearances = [
+            {
+                "code": str(r["symbol"]).split(".", 1)[0],
+                "symbol": r["symbol"],
+                "name": r["name"],
+                "close": r["close"],
+                "change_pct": r["pct_chg"],
+                "net_buy": r["billboard_net"],
+                "buy_amount": r["billboard_buy"],
+                "sell_amount": r["billboard_sell"],
+                "turnover": r["turnover"],
+                "reason": r["reason"],
+                "is_three_day_board": bool(r["is_three_day_board"]),
+                "seat_structure": r["seat_structure"],
+                "inst_net": r["inst_net"],
+                "lhasa_buy_ratio": r["lhasa_buy_ratio"],
+                "quant_hot_net": r["quant_hot_net"],
+            }
+            for r in df.head(_MAX_APPEARANCES).to_dict(orient="records")
+        ]
+        payload: dict[str, Any] = {
+            "date": trade_date,
+            "count": int(len(df)),
+            "appearances": appearances,
+        }
+        if code:
+            payload["code"] = code
+            row = df.iloc[0].to_dict()
+            payload["seat_summary"] = {
+                "seat_structure": row.get("seat_structure"),
+                "inst_buy": row.get("inst_buy"),
+                "inst_sell": row.get("inst_sell"),
+                "inst_net": row.get("inst_net"),
+                "inst_seat_count": row.get("inst_seat_count"),
+                "north_net": row.get("north_net"),
+                "lhasa_buy": row.get("lhasa_buy"),
+                "lhasa_buy_seat_count": row.get("lhasa_buy_seat_count"),
+                "lhasa_buy_ratio": row.get("lhasa_buy_ratio"),
+                "quant_hot_net": row.get("quant_hot_net"),
+                "top_buy_seat": row.get("top_buy_seat"),
+                "top_sell_seat": row.get("top_sell_seat"),
+            }
+        return payload
 
     @staticmethod
     def _error(message: str) -> str:

@@ -160,14 +160,17 @@ def _run_leg(
     bars_per_year: int | None,
 ) -> dict:
     with tempfile.TemporaryDirectory(prefix="cost-compare-") as scratch:
-        return engine.run_backtest(
-            dict(strategy_config),
-            loader,
-            signal_engine,
-            Path(scratch),
-            bars_per_year,  # type: ignore[arg-type]
-            persist=False,
-        )
+        try:
+            return engine.run_backtest(
+                dict(strategy_config),
+                loader,
+                signal_engine,
+                Path(scratch),
+                bars_per_year,  # type: ignore[arg-type]
+                persist=False,
+            )
+        except SystemExit as exc:
+            raise RuntimeError(f"backtest leg exited early (code={exc.code})") from exc
 
 
 def compare_profiles(

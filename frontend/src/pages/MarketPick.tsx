@@ -26,6 +26,7 @@ import {
   type MarketPickHistorySummary,
   type MarketPickResult,
   type MarketPickStatus,
+  type RealtimeIndustryCrowding,
 } from "@/lib/api";
 import { HorizonStrip } from "@/components/process/HorizonStrip";
 import { cn } from "@/lib/utils";
@@ -157,7 +158,38 @@ function stanceLabel(stance: string | undefined, t: TFunction): string {
   return t("marketPick.stanceNone");
 }
 
-function BreadthThermometer({ breadth, t }: { breadth: MarketPickBreadth; t: TFunction }) {
+function mpCycleLabel(phase: string | undefined): string | null {
+  if (!phase || phase === "neutral") return null;
+  const map: Record<string, string> = {
+    freezing: "冰点筑底",
+    warming: "试错回暖",
+    climax: "主升共振",
+    divergence: "高位分歧",
+    ebbing: "退潮亏钱",
+  };
+  return map[phase] || null;
+}
+
+function mpHuddleLabel(state: string | undefined): string | null {
+  if (!state || state === "neutral") return null;
+  const map: Record<string, string> = {
+    huddle_active: "主线强抱团",
+    bear_huddle: "弱市防守抱团",
+    scattered: "散乱电风扇",
+    huddle_collapse: "抱团瓦解退潮",
+  };
+  return map[state] || null;
+}
+
+function BreadthThermometer({
+  breadth,
+  crowding,
+  t,
+}: {
+  breadth: MarketPickBreadth;
+  crowding?: RealtimeIndustryCrowding | null;
+  t: TFunction;
+}) {
   const stateClass =
     breadth.state === "warm"
       ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
@@ -177,12 +209,40 @@ function BreadthThermometer({ breadth, t }: { breadth: MarketPickBreadth; t: TFu
       className="rounded-lg border bg-muted/20 p-3.5 flex flex-col gap-2.5"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Activity className="h-4 w-4 text-primary" />
           <span className="text-sm font-semibold">{t("marketPick.breadthTitle")}</span>
           <span className={cn("rounded border px-1.5 py-0.5 text-xs font-medium", stateClass)}>
             {stateLabel}
           </span>
+          {mpCycleLabel(breadth.cycle_phase) && (
+            <span className="rounded border border-primary/30 bg-primary/10 px-1.5 py-0.5 text-xs font-medium text-primary">
+              周期·{mpCycleLabel(breadth.cycle_phase)}
+            </span>
+          )}
+          {mpHuddleLabel(breadth.huddle_state) && (
+            <span className="rounded border bg-background px-1.5 py-0.5 text-xs font-medium">
+              结构·{mpHuddleLabel(breadth.huddle_state)}
+            </span>
+          )}
+          {breadth.max_streak != null && breadth.max_streak > 0 && (
+            <span className="rounded bg-background px-1.5 py-0.5 text-xs font-mono">
+              最高 {breadth.max_streak} 连板
+            </span>
+          )}
+          {breadth.top5pct_amount_share != null && (
+            <span className="rounded bg-background px-1.5 py-0.5 text-xs font-mono text-muted-foreground">
+              前5%吸金 {formatPct(breadth.top5pct_amount_share, 1)}
+              {breadth.crowding_pctl_60d != null
+                ? ` (分位 ${formatPct(breadth.crowding_pctl_60d, 0)})`
+                : ""}
+            </span>
+          )}
+          {crowding?.top3_industry_amount_share != null && (
+            <span className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-xs font-mono text-sky-700 dark:text-sky-300">
+              Top3主线吸金 {formatPct(crowding.top3_industry_amount_share, 1)}
+            </span>
+          )}
         </div>
         <span className="text-xs text-muted-foreground font-mono">
           n={breadth.sample_size}
@@ -587,11 +647,14 @@ export function MarketPick() {
         ) : null}
       </div>
 
-      {status && (status.board_list_date || status.warm_running || cooldownMins > 0 || status.bulk_checkpoint_pages > 0) ? (
+      {status && (status.board_list_date || status.boards_with_members > 0 || status.warm_running || cooldownMins > 0 || status.bulk_checkpoint_pages > 0) ? (
         <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
           {status.board_list_date ? (
             <span className="rounded border px-2 py-0.5 bg-muted/30">
               {t("marketPick.statusListDate", { date: status.board_list_date })}
+              {status.total_boards_cached > 0
+                ? ` · ${status.boards_with_members}/${status.total_boards_cached}`
+                : ""}
             </span>
           ) : null}
           {status.warm_running ? (
@@ -601,7 +664,7 @@ export function MarketPick() {
             </span>
           ) : null}
           {cooldownMins > 0 ? (
-            <span className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-amber-700 dark:text-amber-300">
+            <span className="rounded border border-border bg-muted/30 px-2 py-0.5 text-muted-foreground">
               {t("marketPick.statusCooldown", { mins: cooldownMins })}
             </span>
           ) : null}
@@ -620,7 +683,11 @@ export function MarketPick() {
       ) : null}
 
       {viewResult?.breadth && viewResult.breadth.sample_size > 0 ? (
-        <BreadthThermometer breadth={viewResult.breadth} t={t} />
+        <BreadthThermometer
+          breadth={viewResult.breadth}
+          crowding={viewResult.realtime_industry_crowding}
+          t={t}
+        />
       ) : null}
 
       {history.length > 0 && (

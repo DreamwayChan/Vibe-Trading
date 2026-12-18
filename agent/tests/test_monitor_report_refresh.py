@@ -307,3 +307,29 @@ def test_run_monitor_scan_skips_report_refresh_by_default(
     )
     out = run_monitor_scan(cfg, as_of=date(2024, 8, 12), runs_root=runs_root)
     assert out.last_scan_at
+
+
+def test_refresh_catches_system_exit_without_killing_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BaseEngine.run_backtest calls sys.exit(1) on empty signals; API must not exit."""
+    monkeypatch.setenv("VIBE_TRADING_MONITOR_REFRESH_REPORT", "1")
+    from src.config.accessor import reset_env_config
+
+    reset_env_config()
+    runs_root = tmp_path / "runs"
+    run_dir = runs_root / "run_exit"
+    _write_minimal_run(run_dir, end_date="2024-06-01")
+
+    def exiting_backtest(_run_dir_str: str) -> str:
+        raise SystemExit(1)
+
+    result = refresh_bound_run_report(
+        "run_exit",
+        date(2024, 8, 12),
+        runs_root=runs_root,
+        run_backtest_fn=exiting_backtest,
+    )
+    assert result["ok"] is False
+    reset_env_config()
+

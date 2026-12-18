@@ -754,10 +754,11 @@ def register_runs_routes(
         notes, keeps its value: only the evidence payload is refreshed.
         """
         run_dir = _run_dir_or_404(run_id)
+        import asyncio
         from src.sector_pick.regime_infer import infer_run, write_strategy_style
 
         try:
-            evidence = infer_run(run_dir)
+            evidence = await asyncio.to_thread(infer_run, run_dir)
         except RuntimeError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         existing = (_load_json_file(run_dir / "config.json") or {}).get("strategy_style") or {}

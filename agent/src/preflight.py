@@ -142,7 +142,7 @@ def _check_okx() -> CheckResult:
         resp = requests.get(
             "https://www.okx.com/api/v5/market/candles",
             params={"instId": "BTC-USDT", "bar": "1D", "limit": "1"},
-            timeout=10,
+            timeout=5,
         )
         data = resp.json()
         if data.get("code") == "0":
@@ -238,9 +238,7 @@ def _check_tushare() -> CheckResult:
             impact="A-share data unavailable",
         )
 
-    try:
-        import tushare  # noqa: F401
-    except ImportError:
+    if find_spec("tushare") is None:
         return CheckResult(
             name="Tushare",
             status="skipped",
@@ -275,10 +273,8 @@ def _check_content_filter_threshold() -> CheckResult:
 
 
 def _check_ccxt() -> CheckResult:
-    """Check ccxt availability."""
-    try:
-        import ccxt  # noqa: F401
-    except ImportError:
+    """Check ccxt availability without importing 100+ exchange modules."""
+    if find_spec("ccxt") is None:
         return CheckResult(
             name="ccxt",
             status="skipped",

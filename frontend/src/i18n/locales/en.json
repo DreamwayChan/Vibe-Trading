@@ -1184,7 +1184,7 @@
     "subtitle": "Whole-market structure radar and research entry: screens Eastmoney industry/concept boards using QFQ dual-track structure (relative strength vs knife) and the market breadth thermometer. Routine refreshes reuse the data lake and cached taxonomy; click any board to inspect constituents or launch hypothesis research.",
     "refreshToday": "Refresh today",
     "refreshLists": "Sync Eastmoney lists",
-    "refreshListsHint": "Force re-fetching industry/concept taxonomy from Eastmoney and resuming any partial sweep. Routine scans reuse cached lists within 7 days for speed and reliability.",
+    "refreshListsHint": "Low-frequency maintenance: sync latest industry/concept taxonomy and constituents. Routine 'Refresh today' scans run 100% offline against the local board baseline + Data Center bars with zero Eastmoney API calls.",
     "scanning": "Scanning…",
     "loading": "Loading market pick…",
     "loadFailed": "Failed to load market pick",

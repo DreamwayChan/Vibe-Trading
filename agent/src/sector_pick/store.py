@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 
 _STATE_FILENAME = "state.json"
 _HISTORY_DIRNAME = "history"
+_WIND_HISTORY_DIRNAME = "wind_history"
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
@@ -221,6 +222,93 @@ def list_history_series(*, limit: int = 30) -> dict:
             }
         )
     return {"days": days}
+
+
+def wind_history_dir() -> Path:
+    """Return ``~/.vibe-trading/sector_pick/wind_history/``, creating it when missing."""
+    path = sector_pick_dir() / _WIND_HISTORY_DIRNAME
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def wind_snapshot_path(as_of: str) -> Path:
+    if not _DATE_RE.match(as_of):
+        raise ValueError(f"invalid as_of date: {as_of!r}")
+    return wind_history_dir() / f"{as_of}.json"
+
+
+def save_wind_snapshot(as_of: str, payload: dict) -> Path:
+    """Persist one historical/live wind-cards scan snapshot keyed by ``YYYY-MM-DD``."""
+    return _atomic_write_json(wind_snapshot_path(as_of), payload)
+
+
+def load_wind_snapshot(as_of: str) -> dict | None:
+    """Load one day's persisted wind-cards snapshot, or None when missing/corrupt."""
+    try:
+        path = wind_snapshot_path(as_of)
+    except ValueError:
+        return None
+    if not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("wind snapshot unreadable (%s): %s", path, exc)
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def list_wind_snapshot_dates() -> list[str]:
+    root = wind_history_dir()
+    dates = [p.stem for p in root.glob("*.json") if _DATE_RE.match(p.stem)]
+    dates.sort()
+    return dates
+
+
+def list_wind_snapshot_summaries(*, limit: int = 30) -> list[dict]:
+    """Newest-first summaries for historical wind scan pills."""
+    dates = list_wind_snapshot_dates()
+    if limit > 0:
+        dates = dates[-limit:]
+    summaries: list[dict] = []
+    for as_of in reversed(dates):
+        snap = load_wind_snapshot(as_of)
+        if not isinstance(snap, dict):
+            continue
+        sectors = snap.get("sectors") or []
+        main_n = 0
+        launch_n = 0
+        fade_n = 0
+        top_sector = None
+        top_score = -999.0
+        for row in sectors:
+            if not isinstance(row, dict):
+                continue
+            w = row.get("wind") or {}
+            st = str(w.get("state") or "")
+            sc = w.get("score")
+            if st == "main":
+                main_n += 1
+            elif st == "launch":
+                launch_n += 1
+            elif st == "fade":
+                fade_n += 1
+            if isinstance(sc, (int, float)) and float(sc) > top_score:
+                top_score = float(sc)
+                top_sector = str(row.get("sector_name") or row.get("sector") or "")
+        summaries.append(
+            {
+                "as_of": str(snap.get("as_of") or as_of),
+                "scanned_at": str(snap.get("scanned_at") or ""),
+                "sector_count": len(sectors),
+                "main_count": main_n,
+                "launch_count": launch_n,
+                "fade_count": fade_n,
+                "top_sector": top_sector,
+                "top_score": None if top_score <= -900 else round(top_score, 3),
+            }
+        )
+    return summaries
 
 
 def _atomic_write_json(path: Path, payload: dict) -> Path:

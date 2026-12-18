@@ -106,3 +106,47 @@ class TestFetchOneCodeHandling:
         loader._fetch_one(bs_mock, "000001.SZ", "2024-01-01", "2024-01-31")
         call_args = bs_mock.query_history_k_data_plus.call_args
         assert call_args[0][0] == "sz.000001"
+
+
+class TestBaoStockSocketGuard:
+    """Verify socketutil patch prevents infinite hangs on EOF and timeouts."""
+
+    def test_send_msg_aborts_immediately_on_eof(self):
+        """When peer closes socket early (recv -> b''), send_msg must not infinite-loop."""
+        from unittest.mock import MagicMock
+        import baostock.common.context as bs_context
+        import baostock.util.socketutil as socketutil
+        from backtest.loaders.baostock_loader import _ensure_baostock_socket_guard
+
+        _ensure_baostock_socket_guard()
+        fake_sock = MagicMock()
+        fake_sock.recv.return_value = b""
+        setattr(bs_context, "default_socket", fake_sock)
+        try:
+            out = socketutil.send_msg("hello")
+            assert out is None
+            assert getattr(bs_context, "default_socket", None) is None
+            fake_sock.close.assert_called_once()
+        finally:
+            setattr(bs_context, "default_socket", None)
+
+    def test_send_msg_aborts_on_socket_timeout(self):
+        """Socket timeout clears default_socket and returns None instead of hanging."""
+        import socket
+        from unittest.mock import MagicMock
+        import baostock.common.context as bs_context
+        import baostock.util.socketutil as socketutil
+        from backtest.loaders.baostock_loader import _ensure_baostock_socket_guard
+
+        _ensure_baostock_socket_guard()
+        fake_sock = MagicMock()
+        fake_sock.recv.side_effect = socket.timeout("timed out")
+        setattr(bs_context, "default_socket", fake_sock)
+        try:
+            out = socketutil.send_msg("hello")
+            assert out is None
+            assert getattr(bs_context, "default_socket", None) is None
+            fake_sock.close.assert_called_once()
+        finally:
+            setattr(bs_context, "default_socket", None)
+

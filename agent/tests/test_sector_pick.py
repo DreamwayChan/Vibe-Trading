@@ -49,14 +49,18 @@ from src.sector_pick.store import (
 
 def test_catalog_has_unique_keys_and_recipes() -> None:
     keys = [row.key for row in CATALOG]
-    assert len(keys) == 8
-    assert len(set(keys)) == 8
-    assert recipe_by_key("cro").confirm_ids == ("gtja191_171", "gtja191_075")
+    assert len(keys) == 18
+    assert len(set(keys)) == 18
+    assert recipe_by_key("domsub80").run_id == "run_20261217_H_dt1_domsub80_seat_reg_pullback_qfq"
+    assert recipe_by_key("litho").panel == "光刻机 BK0884"
+    assert recipe_by_key("cro").confirm_ids == ("gtja191_171",)
+    assert recipe_by_key("cro0899").panel == "CRO BK0899"
     assert recipe_by_key("cro").use_max_veto is False
-    assert recipe_by_key("copper").run_id == "20261111_111500_05_H8_copper_081_160_qfq"
+    assert recipe_by_key("copper").run_id == "run_20261218_H_copper1_bk1615_164_081_micro_qfq"
     # Momentum-only recipe: empty confirm legs must stay empty (coverage reads 1.0).
-    assert recipe_by_key("vrar").confirm_ids == ()
-    assert recipe_by_key("trendstock").confirm_ids == ("qlib158_cord30", "qlib158_ksft")
+    assert recipe_by_key("robot").confirm_ids == ()
+    assert recipe_by_key("trendstock").confirm_ids == ("gtja191_012",)
+    assert missing_run_keys() == []
     assert recipe_by_key("broker") is None
     assert recipe_by_key("missing") is None
 
@@ -117,7 +121,7 @@ def test_validate_enabled_keys_rejects_unknown() -> None:
         validate_enabled_keys(["robot", "not-a-board"])
     assert validate_enabled_keys([]) == []
     # Output follows catalog order, not the caller's order.
-    assert validate_enabled_keys(["robot", "copper"]) == ["copper", "robot"]
+    assert validate_enabled_keys(["copper", "robot"]) == ["robot", "copper"]
 
 
 def _close_trend(n: int = 40, start: float = 10.0, step: float = 0.2) -> pd.DataFrame:
@@ -778,12 +782,12 @@ def test_store_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     state = load_state()
     assert state.enabled_keys == default_enabled_keys()
-    state.enabled_keys = ["robot", "copper"]
+    state.enabled_keys = ["copper", "robot"]
     save_state(state)
     loaded = load_state()
     # save_state re-orders to catalog order, so the roundtrip is order-stable
     # but not caller-ordered.
-    assert loaded.enabled_keys == ["copper", "robot"]
+    assert loaded.enabled_keys == ["robot", "copper"]
 
 
 def test_store_keeps_explicit_empty_enabled(
@@ -917,3 +921,50 @@ def test_history_series_is_chronological_with_ranks(
     assert first == {"robot": 1, "copper": 2}
     assert second == {"robot": 2, "copper": 1}
     assert series["days"][1]["recommended_key"] == "copper"
+
+
+def test_wind_snapshot_persistence_and_historical_timeline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.sector_pick.store import (
+        list_wind_snapshot_summaries,
+        load_wind_snapshot,
+        save_wind_snapshot,
+    )
+    from src.sector_pick.wind_scan import _clip_data_map_as_of, evaluate_sector_wind
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    idx = pd.bdate_range("2024-01-02", periods=90)
+    data_map = {}
+    for k, mult in enumerate((1.0, 1.01, 0.99, 1.02)):
+        px = pd.Series([10.0 * (1.0 + 0.004 * i * mult) for i in range(len(idx))], index=idx)
+        data_map[f"S{k}.SZ"] = pd.DataFrame(
+            {"open": px * 0.995, "high": px * 1.01, "low": px * 0.99, "close": px, "volume": 1_000_000.0},
+            index=idx,
+        )
+    bench_px = pd.Series([3000.0 * (1.0 + 0.001 * i) for i in range(len(idx))], index=idx)
+    bench = pd.DataFrame({"open": bench_px, "close": bench_px, "volume": 1e8}, index=idx)
+
+    clipped = _clip_data_map_as_of(data_map, idx[69].date())
+    clipped_bench = _clip_data_map_as_of({"000300.SH": bench}, idx[69].date())["000300.SH"]
+    w_hist = evaluate_sector_wind(clipped, clipped_bench, horizon=5)
+    assert w_hist["status"] == "ok"
+    assert w_hist["as_of"] == str(idx[69])[:10]
+    assert len(w_hist["timeline"]) == 20
+    assert "prev_5d" in w_hist["transitions"]
+    assert "prev_10d" in w_hist["transitions"]
+    assert "spatial_leader" in w_hist
+
+    save_wind_snapshot(
+        "2024-04-08",
+        {
+            "as_of": "2024-04-08",
+            "scanned_at": "2024-04-08T08:00:00Z",
+            "sectors": [{"sector": "robot", "sector_name": "人形机器人", "wind": w_hist, "cards": []}],
+        },
+    )
+    loaded = load_wind_snapshot("2024-04-08")
+    assert loaded is not None and loaded["as_of"] == "2024-04-08"
+    sums = list_wind_snapshot_summaries()
+    assert len(sums) == 1 and sums[0]["as_of"] == "2024-04-08"
+    assert sums[0]["top_sector"] == "人形机器人"

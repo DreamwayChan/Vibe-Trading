@@ -153,10 +153,32 @@ from src.api.scheduled_routes import (  # noqa: E402
 
 @app.on_event("startup")
 async def _run_startup_preflight() -> None:
-    """Run preflight checks on server startup."""
-    from src.preflight import run_preflight
+    """Sync env immediately and run network preflight checks off the startup critical path."""
+    import threading
 
-    run_preflight(console)
+    try:
+        from src.config.accessor import reset_env_config
+        from src.providers.llm import _ensure_dotenv, _sync_provider_env
+
+        _ensure_dotenv()
+        reset_env_config()
+        _sync_provider_env()
+    except Exception:  # noqa: BLE001 — preflight thread will report details
+        logger.debug("startup env sync skipped", exc_info=True)
+
+    def _bg_preflight() -> None:
+        try:
+            from src.preflight import run_preflight
+
+            run_preflight(console)
+        except Exception:  # noqa: BLE001 — diagnostics must never crash server
+            logger.warning("background startup preflight failed", exc_info=True)
+
+    threading.Thread(
+        target=_bg_preflight,
+        name="vibe-startup-preflight",
+        daemon=True,
+    ).start()
     _start_scheduled_research_executor()
 
 
@@ -398,6 +420,14 @@ def serve_main(argv: list[str] | None = None) -> int:
     print("  Vibe-Trading Server")
     print(f"  http://127.0.0.1:{args.port}")
     print("=" * 50)
+
+    # Dump C-level stack traces to stderr (backend.log) on fatal signals.
+    try:
+        import faulthandler
+
+        faulthandler.enable()
+    except Exception:  # noqa: BLE001 — stderr may be non-fileno in tests
+        pass
 
     # Redact api_key=/ticket= values from Uvicorn's access log (it logs the full
     # request line including the query string). Installed before run() so the
