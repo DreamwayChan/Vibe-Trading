@@ -155,3 +155,58 @@ def test_run_wind_cards_fail_soft_and_skip_bad_factors(monkeypatch, tmp_path):
     assert failed[0]["status"] == "error"
     assert failed[0]["tradable"] is False
     assert failed[0]["cards"] == []
+
+
+def test_fast_lake_or_fetch_bars_tops_up_stale_settled_tail(monkeypatch):
+    import src.sector_pick.wind_scan as ws
+    from src.data import hub
+
+    # Lake only has bars through Thursday 2026-12-17 while expected settled session is Friday 2026-12-18
+    dates = pd.bdate_range("2026-11-16", "2026-12-17")
+    syms = ["600000.SH", "600001.SH", "600002.SH"]
+    rows = []
+    for s in syms:
+        for d in dates:
+            rows.append(
+                {
+                    "symbol": s,
+                    "date": d,
+                    "open": 10.0,
+                    "high": 10.5,
+                    "low": 9.8,
+                    "close": 10.2,
+                    "volume": 1000.0,
+                    "amount": 1_020_000.0,
+                }
+            )
+    lake_df = pd.DataFrame(rows)
+    monkeypatch.setattr(hub, "adjusted_bars", lambda *a, **k: lake_df)
+    monkeypatch.setattr(ws, "_expected_settled_session", lambda end, interval="1D": pd.Timestamp("2026-12-18"))
+
+    tail_calls = []
+
+    def fake_tail_fetch(symbols, *, start, end, source, interval):
+        tail_calls.append((list(symbols), start, end))
+        t_idx = pd.DatetimeIndex([pd.Timestamp("2026-12-18")], name="date")
+        return {
+            s: pd.DataFrame(
+                {"open": [10.3], "high": [10.8], "low": [10.1], "close": [10.6], "volume": [1200.0]},
+                index=t_idx,
+            )
+            for s in symbols
+        }, {}
+
+    monkeypatch.setattr(ws, "_ORIG_FETCH_BARS", fake_tail_fetch)
+    monkeypatch.setattr(ws, "_fetch_bars", fake_tail_fetch)
+
+    out, errs = ws._fast_lake_or_fetch_bars(
+        syms,
+        start="2026-11-16",
+        end="2026-12-19",
+        source="tushare",
+        interval="1D",
+    )
+    assert errs == {}
+    assert len(tail_calls) == 1
+    assert tail_calls[0][1] == "2026-12-18"
+    assert max(df.index.max() for df in out.values()) == pd.Timestamp("2026-12-18")

@@ -263,6 +263,7 @@ export interface IngestRequest {
   symbols?: string[];
   limit?: number;
   interval?: string;
+  workers?: number;
   refresh?: boolean;
 }
 

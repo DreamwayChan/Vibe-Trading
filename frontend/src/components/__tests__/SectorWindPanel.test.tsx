@@ -4,13 +4,25 @@ import userEvent from "@testing-library/user-event";
 import { SectorWindPanel } from "@/components/SectorWindPanel";
 
 vi.mock("@/lib/api", () => ({
-  api: { getSectorWindCards: vi.fn() },
+  api: {
+    getSectorWindCards: vi.fn(),
+    listSectorWindHistory: vi.fn(),
+    getSectorWindHistoryDay: vi.fn(),
+  },
 }));
 
 import { api } from "@/lib/api";
 
 describe("SectorWindPanel", () => {
-  beforeEach(() => vi.clearAllMocks());
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(api.listSectorWindHistory).mockResolvedValue([]);
+    vi.mocked(api.getSectorWindHistoryDay).mockResolvedValue({
+      as_of: "",
+      sectors: [],
+      history: [],
+    });
+  });
 
   it("renders wind state and factor cards after a scan", async () => {
     vi.mocked(api.getSectorWindCards).mockResolvedValue({
@@ -99,5 +111,76 @@ describe("SectorWindPanel", () => {
     render(<SectorWindPanel />);
     await userEvent.click(screen.getByRole("button"));
     await waitFor(() => expect(screen.getByText("boom")).toBeInTheDocument());
+  });
+
+  it("hydrates latest snapshot on mount and switches snapshots without triggering a live scan", async () => {
+    const historyRows = [
+      { as_of: "2026-12-17", sector_count: 2, main_count: 1, launch_count: 0, fade_count: 0, top_sector: "炼焦煤" },
+      { as_of: "2026-12-11", sector_count: 2, main_count: 0, launch_count: 1, fade_count: 0, top_sector: "食品饮料" },
+    ];
+    vi.mocked(api.getSectorWindHistoryDay).mockImplementation(async (asOf: string) => {
+      if (asOf === "latest" || asOf === "2026-12-17") {
+        return {
+          as_of: "2026-12-17",
+          cached: true,
+          sectors: [
+            {
+              sector: "coking",
+              sector_name: "炼焦煤",
+              wind: { as_of: "2026-12-17", state: "main", score: 1.29 },
+              cards: [],
+            },
+          ],
+          history: historyRows,
+        };
+      }
+      return {
+        as_of: "2026-12-11",
+        cached: true,
+        sectors: [
+          {
+            sector: "food",
+            sector_name: "食品饮料",
+            wind: { as_of: "2026-12-11", state: "launch", score: 0.88 },
+            cards: [],
+          },
+        ],
+        history: historyRows,
+      };
+    });
+
+    render(<SectorWindPanel keys={["coking", "food"]} />);
+
+    // Mount automatically renders the latest persisted snapshot (surviving page refresh)
+    await waitFor(() => expect(screen.getByText("炼焦煤")).toBeInTheDocument());
+    expect(screen.getByText("截面 2026-12-17")).toBeInTheDocument();
+
+    const latestBtn = screen.getByRole("button", { name: "最新截面" });
+    const dec17Btn = screen.getByRole("button", { name: /2026-12-17/ });
+    const dec11Btn = screen.getByRole("button", { name: /2026-12-11/ });
+
+    // Only "最新截面" is highlighted, NOT "2026-12-17" at the same time
+    expect(latestBtn.className).toContain("border-primary");
+    expect(dec17Btn.className).not.toContain("border-primary");
+
+    // Switch to 2026-12-11 historical snapshot
+    await userEvent.click(dec11Btn);
+    await waitFor(() => expect(screen.getByText("食品饮料")).toBeInTheDocument());
+    expect(screen.getByText("截面 2026-12-11")).toBeInTheDocument();
+    expect(dec11Btn.className).toContain("border-primary");
+    expect(latestBtn.className).not.toContain("border-primary");
+
+    // Switch to 2026-12-17 historical snapshot
+    await userEvent.click(dec17Btn);
+    await waitFor(() => expect(screen.getByText("炼焦煤")).toBeInTheDocument());
+    expect(dec17Btn.className).toContain("border-primary");
+    expect(latestBtn.className).not.toContain("border-primary");
+
+    // Switch from 2026-12-17 back to "最新截面": NO live wind scan should be triggered!
+    await userEvent.click(latestBtn);
+    expect(latestBtn.className).toContain("border-primary");
+    expect(dec17Btn.className).not.toContain("border-primary");
+    expect(screen.getByText("炼焦煤")).toBeInTheDocument();
+    expect(api.getSectorWindCards).not.toHaveBeenCalled();
   });
 });

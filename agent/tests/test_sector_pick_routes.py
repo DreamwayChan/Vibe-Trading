@@ -27,10 +27,12 @@ def client(home: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
 
 
 def test_get_sector_pick_defaults_to_full_catalog(client: TestClient) -> None:
+    from src.sector_pick.catalog import CATALOG
+
     response = client.get("/sector-pick")
     assert response.status_code == 200
     body = response.json()
-    assert len(body["catalog"]) == 8
+    assert len(body["catalog"]) == len(CATALOG)
     assert body["result"] is None
     assert "robot" in body["enabled_keys"]
     assert "copper" in body["enabled_keys"]
@@ -48,13 +50,15 @@ def test_put_rejects_unknown_key(client: TestClient) -> None:
 
 
 def test_put_persists_enabled_keys(client: TestClient) -> None:
+    from src.sector_pick.catalog import CATALOG
+
     response = client.put("/sector-pick", json={"enabled_keys": ["copper", "robot"]})
     assert response.status_code == 200
     body = response.json()
-    # Persisted in catalog order (copper sits before robot on the shelf).
-    assert body["enabled_keys"] == ["copper", "robot"]
+    expected = [row.key for row in CATALOG if row.key in {"copper", "robot"}]
+    assert body["enabled_keys"] == expected
     again = client.get("/sector-pick")
-    assert again.json()["enabled_keys"] == ["copper", "robot"]
+    assert again.json()["enabled_keys"] == expected
 
 
 def test_scan_endpoint_uses_run_sector_pick_scan(
@@ -220,10 +224,53 @@ def test_holdings_unknown_key(client: TestClient) -> None:
     assert response.status_code == 400
 
 
-def test_wind_cards_route_delegates(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_wind_cards_route_delegates_and_serves_latest_snapshot(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import src.sector_pick.wind_scan as ws
 
-    monkeypatch.setattr(ws, "run_wind_cards", lambda keys=None: [{"sector": "robot", "cards": []}])
+    # Initially empty wind history returns empty latest payload (no 404)
+    empty_latest = client.get("/sector-pick/wind-history/latest")
+    assert empty_latest.status_code == 200
+    assert empty_latest.json() == {
+        "as_of": "",
+        "scanned_at": "",
+        "cached": True,
+        "sectors": [],
+        "history": [],
+    }
+
+    # Empty/no_data scan without wind.as_of must not persist a bogus snapshot
+    monkeypatch.setattr(ws, "run_wind_cards", lambda keys=None, **kw: [{"sector": "robot", "cards": []}])
+    no_bar_resp = client.post("/sector-pick/wind-cards", json=["robot"])
+    assert no_bar_resp.status_code == 200
+    assert no_bar_resp.json()["sectors"] == [{"sector": "robot", "cards": []}]
+    assert no_bar_resp.json()["history"] == []
+
+    # Real scan with wind.as_of persists and is returned by /wind-history/latest
+    monkeypatch.setattr(
+        ws,
+        "run_wind_cards",
+        lambda keys=None, **kw: [
+            {
+                "sector": "robot",
+                "sector_name": "人形机器人",
+                "wind": {"as_of": "2026-12-18", "state": "launch", "score": 0.91},
+                "cards": [],
+            }
+        ],
+    )
     response = client.post("/sector-pick/wind-cards", json=["robot"])
     assert response.status_code == 200
-    assert response.json() == {"sectors": [{"sector": "robot", "cards": []}]}
+    payload = response.json()
+    assert payload["as_of"] == "2026-12-18"
+    assert payload["cached"] is False
+    assert len(payload["history"]) == 1
+    assert payload["history"][0]["as_of"] == "2026-12-18"
+
+    latest = client.get("/sector-pick/wind-history/latest")
+    assert latest.status_code == 200
+    latest_body = latest.json()
+    assert latest_body["as_of"] == "2026-12-18"
+    assert latest_body["cached"] is True
+    assert latest_body["sectors"][0]["sector"] == "robot"

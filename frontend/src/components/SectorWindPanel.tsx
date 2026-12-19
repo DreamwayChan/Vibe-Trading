@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Calendar, History, Loader2, TrendingDown, TrendingUp, Wind } from "lucide-react";
 import {
@@ -48,6 +48,11 @@ function fmtSigned(v: number | null | undefined, digits = 2): string {
 
 type WindFilter = "all" | "tailwind" | "headwind" | "improving";
 
+interface WindSnapshotView {
+  asOf: string;
+  sectors: SectorWindSector[];
+}
+
 export function SectorWindPanel({
   keys,
   selectedAsOf,
@@ -56,37 +61,116 @@ export function SectorWindPanel({
   selectedAsOf?: string | null;
 }) {
   const { t } = useTranslation();
-  const [sectors, setSectors] = useState<SectorWindSector[] | null>(null);
-  const [activeAsOf, setActiveAsOf] = useState<string>("");
+  const [latestSnap, setLatestSnap] = useState<WindSnapshotView | null>(null);
+  const [historyAsOf, setHistoryAsOf] = useState<string | null>(null);
+  const [historySnap, setHistorySnap] = useState<WindSnapshotView | null>(null);
   const [dateInput, setDateInput] = useState<string>("");
   const [history, setHistory] = useState<SectorWindHistorySummary[]>([]);
   const [filter, setFilter] = useState<WindFilter>("all");
   const [running, setRunning] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const manualActionRef = useRef(false);
+  const prevSelectedAsOfRef = useRef<string | null | undefined>(selectedAsOf);
 
   useEffect(() => {
     let cancelled = false;
-    const fn = api.listSectorWindHistory;
-    if (typeof fn !== "function") return;
-    fn(20)
-      .then((rows) => {
-        if (!cancelled && Array.isArray(rows)) setHistory(rows);
-      })
-      .catch(() => {});
+    (async () => {
+      const getDay = api.getSectorWindHistoryDay;
+      if (typeof getDay === "function") {
+        try {
+          const res = await getDay("latest");
+          if (cancelled || !res) return;
+          if (!manualActionRef.current) {
+            if (Array.isArray(res.history)) setHistory(res.history);
+            if (Array.isArray(res.sectors) && (res.as_of || res.sectors.length > 0)) {
+              setLatestSnap({ asOf: res.as_of || "", sectors: res.sectors });
+            }
+          }
+          return;
+        } catch {
+          // Fall back to listSectorWindHistory below when "latest" is unsupported in mocks
+        }
+      }
+      const listFn = api.listSectorWindHistory;
+      if (typeof listFn !== "function") return;
+      try {
+        const rows = await listFn(20);
+        if (cancelled || !Array.isArray(rows)) return;
+        if (!manualActionRef.current) setHistory(rows);
+        if (rows.length > 0 && typeof getDay === "function" && !manualActionRef.current) {
+          const day = await getDay(rows[0].as_of);
+          if (!cancelled && day && Array.isArray(day.sectors) && !manualActionRef.current) {
+            setLatestSnap({ asOf: day.as_of || rows[0].as_of, sectors: day.sectors });
+          }
+        }
+      } catch {
+        /* initial snapshot hydration is best-effort */
+      }
+    })();
     return () => {
       cancelled = true;
     };
   }, []);
 
-  useEffect(() => {
-    if (selectedAsOf) {
-      setDateInput(selectedAsOf);
-      void runForDate(selectedAsOf);
+  async function selectHistoryDay(targetAsOf: string | null) {
+    manualActionRef.current = true;
+    setError(null);
+    if (!targetAsOf) {
+      setDateInput("");
+      setHistoryAsOf(null);
+      setHistorySnap(null);
+      if (!latestSnap && history.length > 0 && typeof api.getSectorWindHistoryDay === "function") {
+        setHistoryLoading(true);
+        try {
+          const res = await api.getSectorWindHistoryDay(history[0].as_of);
+          if (res && Array.isArray(res.sectors)) {
+            setLatestSnap({ asOf: res.as_of || history[0].as_of, sectors: res.sectors });
+            if (Array.isArray(res.history)) setHistory(res.history);
+          }
+        } catch (e) {
+          setError(e instanceof Error ? e.message : String(e));
+        } finally {
+          setHistoryLoading(false);
+        }
+      }
+      return;
     }
+
+    setDateInput("");
+    const hasSavedSnap = history.some((h) => h.as_of === targetAsOf);
+    if (typeof api.getSectorWindHistoryDay === "function" && (hasSavedSnap || history.length === 0)) {
+      setHistoryLoading(true);
+      try {
+        const res = await api.getSectorWindHistoryDay(targetAsOf);
+        const resolved = res.as_of || targetAsOf;
+        setHistoryAsOf(resolved);
+        setHistorySnap({ asOf: resolved, sectors: res.sectors });
+        if (Array.isArray(res.history)) setHistory(res.history);
+        return;
+      } catch {
+        // Snapshot for targetAsOf not on disk yet (e.g. parent date or timeline jump) — compute below
+      } finally {
+        setHistoryLoading(false);
+      }
+    }
+    await runForDate(targetAsOf);
+  }
+
+  useEffect(() => {
+    if (prevSelectedAsOfRef.current === selectedAsOf) {
+      if (selectedAsOf) {
+        void selectHistoryDay(selectedAsOf);
+      }
+      return;
+    }
+    prevSelectedAsOfRef.current = selectedAsOf;
+    void selectHistoryDay(selectedAsOf ?? null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedAsOf]);
 
   async function runForDate(targetAsOf?: string) {
+    manualActionRef.current = true;
     setRunning(true);
     setError(null);
     try {
@@ -94,9 +178,18 @@ export function SectorWindPanel({
       const res = cleanDate
         ? await api.getSectorWindCards(keys, cleanDate)
         : await api.getSectorWindCards(keys);
-      setSectors(res.sectors);
-      if (res.as_of) setActiveAsOf(res.as_of);
-      else setActiveAsOf(cleanDate);
+      const resolvedAsOf = res.as_of || cleanDate;
+      if (!cleanDate) {
+        setLatestSnap({ asOf: resolvedAsOf, sectors: res.sectors });
+        setHistoryAsOf(null);
+        setHistorySnap(null);
+      } else {
+        setHistoryAsOf(resolvedAsOf);
+        setHistorySnap({ asOf: resolvedAsOf, sectors: res.sectors });
+        if (!latestSnap || (resolvedAsOf && resolvedAsOf >= latestSnap.asOf)) {
+          setLatestSnap({ asOf: resolvedAsOf, sectors: res.sectors });
+        }
+      }
       if (Array.isArray(res.history)) setHistory(res.history);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -104,6 +197,18 @@ export function SectorWindPanel({
       setRunning(false);
     }
   }
+
+  const activeSnap = historyAsOf ? historySnap : latestSnap;
+  const activeAsOf = activeSnap?.asOf || historyAsOf || "";
+
+  const sectors = useMemo(() => {
+    const raw = activeSnap?.sectors ?? null;
+    if (!raw) return null;
+    if (keys === undefined) return raw;
+    if (keys.length === 0) return [];
+    const wanted = new Set(keys);
+    return raw.filter((row) => wanted.has(row.sector));
+  }, [activeSnap, keys]);
 
   function stateLabel(st: string | undefined): string {
     if (!st) return "—";
@@ -203,13 +308,14 @@ export function SectorWindPanel({
             <button
               type="button"
               onClick={() => {
-                setDateInput("");
-                void runForDate("");
+                void selectHistoryDay(null);
               }}
-              disabled={running}
+              disabled={running || historyLoading}
               className={cn(
                 "rounded border px-2 py-0.5 text-xs",
-                !dateInput ? "border-primary bg-primary/10 text-primary font-medium" : "bg-background hover:bg-muted",
+                historyAsOf === null
+                  ? "border-primary bg-primary/10 text-primary font-medium"
+                  : "bg-background hover:bg-muted",
               )}
             >
               最新截面
@@ -219,14 +325,13 @@ export function SectorWindPanel({
                 key={h.as_of}
                 type="button"
                 onClick={() => {
-                  setDateInput(h.as_of);
-                  void runForDate(h.as_of);
+                  void selectHistoryDay(h.as_of);
                 }}
-                disabled={running}
+                disabled={running || historyLoading}
                 title={`主升 ${h.main_count} · 启动 ${h.launch_count} · 退潮 ${h.fade_count}${h.top_sector ? ` · 榜首 ${h.top_sector}` : ""}`}
                 className={cn(
                   "rounded border px-2 py-0.5 text-xs font-mono inline-flex items-center gap-1",
-                  activeAsOf === h.as_of || dateInput === h.as_of
+                  historyAsOf === h.as_of
                     ? "border-primary bg-primary/10 text-primary font-medium"
                     : "bg-background hover:bg-muted",
                 )}
@@ -394,8 +499,7 @@ export function SectorWindPanel({
                         <span
                           key={pt.date}
                           onClick={() => {
-                            setDateInput(pt.date);
-                            void runForDate(pt.date);
+                            void selectHistoryDay(pt.date);
                           }}
                           title={`${pt.date} · ${stateLabel(pt.state)} · 分数 ${fmt(pt.score, 2)}${retStr}（点击跳转该日）`}
                           className={timelineBlockClass(pt.state, idx === timeline.length - 1)}

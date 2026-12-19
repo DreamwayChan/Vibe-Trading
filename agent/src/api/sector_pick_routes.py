@@ -359,20 +359,31 @@ def register_sector_pick_routes(
         def _wind_cards_sync() -> Dict[str, Any]:
             # Fast-serve cached historical snapshot when not refreshing and all requested keys are covered
             if target_date is not None and not refresh:
-                cached = load_wind_snapshot(target_date.isoformat())
-                if isinstance(cached, dict) and isinstance(cached.get("sectors"), list):
-                    cached_rows = cached["sectors"]
-                    cached_keys = {str(r.get("sector") or "") for r in cached_rows if isinstance(r, dict)}
-                    wanted = set(req_keys) if req_keys else {r.key for r in CATALOG}
-                    if wanted.issubset(cached_keys):
-                        filtered = [r for r in cached_rows if str(r.get("sector") or "") in wanted]
-                        return {
-                            "as_of": str(cached.get("as_of") or target_date.isoformat()),
-                            "scanned_at": str(cached.get("scanned_at") or ""),
-                            "cached": True,
-                            "sectors": filtered,
-                            "history": list_wind_snapshot_summaries(limit=30),
-                        }
+                candidate_dates = [target_date.isoformat()]
+                try:
+                    from datetime import timedelta as _td
+                    from src.data.calendar import cached_previous_trading_day
+
+                    prev_sess = cached_previous_trading_day(target_date + _td(days=1))
+                    if prev_sess and prev_sess not in candidate_dates:
+                        candidate_dates.append(prev_sess)
+                except Exception:  # noqa: BLE001
+                    pass
+                for cand_as_of in candidate_dates:
+                    cached = load_wind_snapshot(cand_as_of)
+                    if isinstance(cached, dict) and isinstance(cached.get("sectors"), list):
+                        cached_rows = cached["sectors"]
+                        cached_keys = {str(r.get("sector") or "") for r in cached_rows if isinstance(r, dict)}
+                        wanted = set(req_keys) if req_keys else {r.key for r in CATALOG}
+                        if wanted.issubset(cached_keys):
+                            filtered = [r for r in cached_rows if str(r.get("sector") or "") in wanted]
+                            return {
+                                "as_of": str(cached.get("as_of") or cand_as_of),
+                                "scanned_at": str(cached.get("scanned_at") or ""),
+                                "cached": True,
+                                "sectors": filtered,
+                                "history": list_wind_snapshot_summaries(limit=30),
+                            }
 
             if target_date is not None:
                 sectors = run_wind_cards(req_keys, as_of=target_date)
@@ -387,33 +398,35 @@ def register_sector_pick_routes(
             effective_as_of = (
                 max(bar_dates)
                 if bar_dates
-                else (target_date.isoformat() if target_date else date.today().isoformat())
+                else (target_date.isoformat() if target_date else "")
             )
             scanned_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
-            # Merge with existing snapshot on disk so partial-key scans do not erase other sectors
-            merged_sectors = list(sectors)
-            existing_snap = load_wind_snapshot(effective_as_of)
-            if isinstance(existing_snap, dict) and isinstance(existing_snap.get("sectors"), list):
-                new_by_k = {str(r.get("sector") or ""): r for r in sectors if isinstance(r, dict)}
-                merged_map = {
-                    str(r.get("sector") or ""): r
-                    for r in existing_snap["sectors"]
-                    if isinstance(r, dict) and r.get("sector")
-                }
-                merged_map.update(new_by_k)
-                order = [r.key for r in CATALOG]
-                merged_sectors = [merged_map[k] for k in order if k in merged_map]
+            # Only persist when at least one sector produced real market-bar wind output,
+            # so empty/no_data runs or invalid dates never pollute wind_history/.
+            if bar_dates and effective_as_of:
+                merged_sectors = list(sectors)
+                existing_snap = load_wind_snapshot(effective_as_of)
+                if isinstance(existing_snap, dict) and isinstance(existing_snap.get("sectors"), list):
+                    new_by_k = {str(r.get("sector") or ""): r for r in sectors if isinstance(r, dict)}
+                    merged_map = {
+                        str(r.get("sector") or ""): r
+                        for r in existing_snap["sectors"]
+                        if isinstance(r, dict) and r.get("sector")
+                    }
+                    merged_map.update(new_by_k)
+                    order = [r.key for r in CATALOG]
+                    merged_sectors = [merged_map[k] for k in order if k in merged_map]
 
-            snap_payload = {
-                "as_of": effective_as_of,
-                "scanned_at": scanned_at,
-                "sectors": merged_sectors,
-            }
-            try:
-                save_wind_snapshot(effective_as_of, snap_payload)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("save_wind_snapshot failed for %s: %s", effective_as_of, exc)
+                snap_payload = {
+                    "as_of": effective_as_of,
+                    "scanned_at": scanned_at,
+                    "sectors": merged_sectors,
+                }
+                try:
+                    save_wind_snapshot(effective_as_of, snap_payload)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("save_wind_snapshot failed for %s: %s", effective_as_of, exc)
 
             return {
                 "as_of": effective_as_of,
@@ -446,19 +459,41 @@ def register_sector_pick_routes(
         as_of: str,
         keys: Optional[List[str]] = Query(default=None),
     ) -> Dict[str, Any]:
-        snap = load_wind_snapshot(as_of)
-        if snap is None:
-            raise HTTPException(status_code=404, detail=f"no wind snapshot for {as_of}")
+        summaries = list_wind_snapshot_summaries(limit=30)
+        if as_of.strip().lower() == "latest":
+            if not summaries:
+                return {
+                    "as_of": "",
+                    "scanned_at": "",
+                    "cached": True,
+                    "sectors": [],
+                    "history": [],
+                }
+            target_as_of = str(summaries[0].get("as_of") or "")
+            snap = load_wind_snapshot(target_as_of)
+            if snap is None:
+                return {
+                    "as_of": "",
+                    "scanned_at": "",
+                    "cached": True,
+                    "sectors": [],
+                    "history": summaries,
+                }
+        else:
+            target_as_of = as_of
+            snap = load_wind_snapshot(target_as_of)
+            if snap is None:
+                raise HTTPException(status_code=404, detail=f"no wind snapshot for {as_of}")
         rows = snap.get("sectors") or []
         if keys:
             wanted = set(keys)
             rows = [r for r in rows if isinstance(r, dict) and str(r.get("sector") or "") in wanted]
         return {
-            "as_of": str(snap.get("as_of") or as_of),
+            "as_of": str(snap.get("as_of") or target_as_of),
             "scanned_at": str(snap.get("scanned_at") or ""),
             "cached": True,
             "sectors": rows,
-            "history": list_wind_snapshot_summaries(limit=30),
+            "history": summaries,
         }
 
     @app.get(

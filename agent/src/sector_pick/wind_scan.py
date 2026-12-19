@@ -33,6 +33,22 @@ from src.sector_pick.wind import (
 _ORIG_FETCH_BARS = _fetch_bars
 
 
+def _expected_settled_session(end: str, interval: str = "1D") -> pd.Timestamp:
+    """Latest settled exchange session on or before ``end`` (Beijing calendar aware)."""
+    from src.data.calendar import cached_previous_trading_day
+    from src.data.lake_fetch import settled_daily_end
+
+    capped = settled_daily_end(end, interval=interval)
+    capped_day = pd.Timestamp(capped).date()
+    session_iso = cached_previous_trading_day(capped_day + timedelta(days=1))
+    if not session_iso:
+        d = capped_day
+        while d.weekday() >= 5:
+            d -= timedelta(days=1)
+        session_iso = d.isoformat()
+    return pd.Timestamp(session_iso)
+
+
 def _fast_lake_or_fetch_bars(
     symbols: list[str],
     *,
@@ -42,8 +58,8 @@ def _fast_lake_or_fetch_bars(
     interval: str,
 ) -> tuple[dict[str, pd.DataFrame], dict[str, str]]:
     """Read settled QFQ daily bars straight from the local lake in <0.1s when covered,
-    avoiding repeated vendor timeouts on delisted historical symbols; fall back to
-    ``_fetch_bars`` whenever monkeypatched in unit tests or when lake coverage is sparse.
+    topping up only any missing settled tail sessions via ``_fetch_bars`` so stale lakes
+    advance to the latest trading day without full-history pulls on delisted/IPO names.
     """
     if _fetch_bars is not _ORIG_FETCH_BARS or str(interval).upper() not in ("1D", "D", "1DAY"):
         return _fetch_bars(symbols, start=start, end=end, source=source, interval=interval)
@@ -61,8 +77,29 @@ def _fast_lake_or_fetch_bars(
             min_needed = 1 if len(symbols) == 1 else max(3, int(len(symbols) * 0.70))
             if len(out) >= min_needed:
                 latest_bar = max(pd.Timestamp(df.index.max()) for df in out.values())
-                # Ensure lake isn't stale by more than 12 calendar days relative to requested end
-                if (pd.Timestamp(end) - latest_bar).days <= 12:
+                expected_ts = _expected_settled_session(end, interval=interval)
+                if latest_bar >= expected_ts:
+                    return out, {}
+                gap_days = (expected_ts - latest_bar).days
+                if 0 < gap_days <= 20:
+                    tail_start = (latest_bar.date() + timedelta(days=1)).isoformat()
+                    try:
+                        tail_map, _ = _fetch_bars(
+                            list(out.keys()),
+                            start=tail_start,
+                            end=end,
+                            source=source,
+                            interval=interval,
+                        )
+                        for sym, tail_df in (tail_map or {}).items():
+                            if sym not in out or tail_df is None or tail_df.empty:
+                                continue
+                            sym_last = pd.Timestamp(out[sym].index.max())
+                            new_rows = tail_df.loc[pd.to_datetime(tail_df.index) > sym_last]
+                            if not new_rows.empty:
+                                out[sym] = pd.concat([out[sym], new_rows]).sort_index()
+                    except Exception:  # noqa: BLE001 — fail-soft to existing lake bars if offline
+                        pass
                     return out, {}
     except Exception:  # noqa: BLE001
         pass
@@ -290,9 +327,10 @@ def run_wind_cards(
     start = (as_of_date - timedelta(days=lookback_days)).isoformat()
     end = as_of_date.isoformat()
     registry = Registry()
+    get_factor = getattr(registry, "get", None)
     pure_ids = [
         fid for fid in registry.list()
-        if "REPAIR" not in str(registry.get(fid).meta.get("notes") or "")
+        if not callable(get_factor) or "REPAIR" not in str(get_factor(fid).meta.get("notes") or "")
     ]
     bench_cache: dict[tuple[str, str], pd.DataFrame | None] = {}
     out: list[dict] = []
